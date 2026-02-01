@@ -1,4 +1,4 @@
-use crate::data_source::DataSource;
+use crate::data_view::TableData;
 use crate::Message;
 use iced::widget::{column, container, mouse_area, text, Column, Row};
 use iced::widget::text::Wrapping;
@@ -15,12 +15,12 @@ pub fn visible_row_count(viewport_height: f32) -> usize {
 
 /// Creates the virtual table view
 pub fn view<'a>(
-    data_source: &'a dyn DataSource,
+    data: &'a dyn TableData,
     scroll_offset: usize,
     viewport_height: f32,
 ) -> Element<'a, Message> {
-    let headers = data_source.headers();
-    let column_widths = data_source.column_widths();
+    let headers = data.headers();
+    let column_widths = data.columns().widths();
 
     // Build header row
     let header_row = build_header_row(headers, column_widths);
@@ -31,7 +31,7 @@ pub fn view<'a>(
     let end_row = start_row + visible_count;
 
     // Build data rows
-    let data_rows = build_data_rows(data_source, start_row, end_row, column_widths);
+    let data_rows = build_data_rows(data, start_row, end_row, column_widths);
 
     // Combine into table
     let table_content: Element<'a, Message> = column![header_row, data_rows]
@@ -80,7 +80,7 @@ fn build_header_row<'a>(headers: &[String], column_widths: &[f32]) -> Element<'a
 }
 
 fn build_data_rows<'a>(
-    data_source: &'a dyn DataSource,
+    data: &'a dyn TableData,
     start_row: usize,
     end_row: usize,
     column_widths: &[f32],
@@ -88,7 +88,7 @@ fn build_data_rows<'a>(
     let mut rows_vec: Vec<Element<'a, Message>> = Vec::new();
 
     for row_idx in start_row..end_row {
-        if let Some(row_data) = data_source.get_row(row_idx) {
+        if let Some(row_data) = data.get_row(row_idx) {
             let is_even = row_idx % 2 == 0;
             let row_element = build_data_row(row_data, column_widths, is_even);
             rows_vec.push(row_element);
@@ -139,12 +139,12 @@ fn build_data_row<'a>(
 pub fn status_bar<'a>(
     scroll_offset: usize,
     visible_count: usize,
-    data_source: &dyn DataSource,
+    data: &dyn TableData,
 ) -> Element<'a, Message> {
-    let known_rows = data_source.known_row_count();
+    let known_rows = data.known_row_count();
     let end_row = (scroll_offset + visible_count).min(known_rows);
 
-    let status_text = if data_source.is_eof() {
+    let status_text = if data.is_eof() {
         format!(
             "Rows {}-{} of {}",
             scroll_offset + 1,

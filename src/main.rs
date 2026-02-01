@@ -1,9 +1,11 @@
+mod columns;
 mod csv_source;
 mod data_source;
+mod data_view;
 mod virtual_table;
 
 use csv_source::CsvDataSource;
-use data_source::DataSource;
+use data_view::TableData;
 use iced::keyboard::{self, Key};
 use iced::mouse::ScrollDelta;
 use iced::widget::{center, column, container, text};
@@ -34,9 +36,10 @@ pub enum Message {
 
 struct App {
     file_name: String,
-    data_source: Option<Box<dyn DataSource>>,
+    data_source: Option<Box<dyn TableData>>,
     scroll_offset: usize,
     viewport_height: f32,
+    viewport_width: f32,
     error: Option<String>,
 }
 
@@ -50,7 +53,8 @@ impl App {
                     file_name: String::new(),
                     data_source: None,
                     scroll_offset: 0,
-                    viewport_height: 600.0, // Default viewport height
+                    viewport_height: 600.0,
+                    viewport_width: 800.0,
                     error: Some("Usage: mesalta <csv_file>".to_string()),
                 },
                 Task::none(),
@@ -70,6 +74,7 @@ impl App {
                     data_source: Some(Box::new(data_source)),
                     scroll_offset: 0,
                     viewport_height: 600.0,
+                    viewport_width: 800.0,
                     error: None,
                 },
                 Task::none(),
@@ -80,6 +85,7 @@ impl App {
                     data_source: None,
                     scroll_offset: 0,
                     viewport_height: 600.0,
+                    viewport_width: 800.0,
                     error: Some(format!("Failed to load CSV: {}", e)),
                 },
                 Task::none(),
@@ -108,6 +114,12 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.viewport_height = size.height;
+                self.viewport_width = size.width;
+                if let Some(data_source) = &mut self.data_source {
+                    // Account for container padding (10px on each side)
+                    let table_width = (size.width - 20.0).max(0.0);
+                    data_source.columns_mut().resize(table_width);
+                }
             }
             Message::ArrowUp => {
                 self.scroll_by(-1, visible_count);

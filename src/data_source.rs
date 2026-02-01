@@ -1,11 +1,8 @@
-/// Trait for data sources that can provide tabular data for display.
-/// Implementations handle loading, caching, and accessing row data.
+/// Trait for data sources that provide tabular data.
+/// Handles loading, caching, and accessing row data.
 pub trait DataSource {
     /// Column headers
     fn headers(&self) -> &[String];
-
-    /// Estimated column widths in pixels
-    fn column_widths(&self) -> &[f32];
 
     /// Get a single row by index, returns None if index is out of bounds
     fn get_row(&self, index: usize) -> Option<&Vec<String>>;
