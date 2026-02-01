@@ -1,23 +1,28 @@
-const MIN_COLUMN_WIDTH: f32 = 80.0;
-const MAX_COLUMN_WIDTH: f32 = 500.0;
+pub const MIN_COLUMN_WIDTH: f32 = 80.0;
+pub const MAX_COLUMN_WIDTH: f32 = 500.0;
 
 /// Manages column widths for table display.
 /// Supports proportional resizing while respecting min/max bounds.
+/// Columns can be "fixed" by user interaction, exempting them from auto-resize.
 #[derive(Debug, Clone)]
 pub struct Columns {
     /// Original widths calculated from content, used as proportional base
     base_widths: Vec<f32>,
     /// Current display widths (may be scaled from base)
     widths: Vec<f32>,
+    /// Tracks which columns have user-set fixed widths
+    fixed: Vec<bool>,
 }
 
 impl Columns {
     /// Creates a new Columns instance with the given initial widths.
     /// These widths serve as both the initial display widths and the proportional base.
     pub fn new(widths: Vec<f32>) -> Self {
+        let len = widths.len();
         Self {
             base_widths: widths.clone(),
             widths,
+            fixed: vec![false; len],
         }
     }
 
@@ -36,25 +41,60 @@ impl Columns {
         self.widths.is_empty()
     }
 
+    /// Sets a column's width manually and marks it as fixed.
+    /// Fixed columns don't participate in proportional resizing.
+    pub fn set_width(&mut self, index: usize, width: f32) {
+        if index < self.widths.len() {
+            self.widths[index] = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+            self.fixed[index] = true;
+        }
+    }
+
+    /// Returns whether a column has a fixed (user-set) width.
+    pub fn is_fixed(&self, index: usize) -> bool {
+        self.fixed.get(index).copied().unwrap_or(false)
+    }
+
     /// Resize columns proportionally to fill the available width.
-    /// Columns maintain their relative proportions while respecting min/max bounds.
+    /// Fixed columns keep their widths; remaining space is distributed among non-fixed columns.
     pub fn resize(&mut self, available_width: f32) {
         if self.base_widths.is_empty() {
             return;
         }
 
-        let base_total: f32 = self.base_widths.iter().sum();
-        if base_total == 0.0 {
+        let num_columns = self.base_widths.len();
+
+        // Calculate space taken by fixed columns
+        let fixed_width: f32 = self
+            .widths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.fixed[*i])
+            .map(|(_, w)| w)
+            .sum();
+
+        // Remaining width for non-fixed columns
+        let remaining_available = (available_width - fixed_width).max(0.0);
+
+        // Base total for non-fixed columns only
+        let non_fixed_base: f32 = self
+            .base_widths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.fixed[*i])
+            .map(|(_, w)| w)
+            .sum();
+
+        if non_fixed_base == 0.0 {
             return;
         }
 
-        let num_columns = self.base_widths.len();
-        let mut new_widths = vec![0.0f32; num_columns];
-        let mut locked = vec![false; num_columns];
+        let mut new_widths = self.widths.clone();
+        let mut locked = self.fixed.clone();
 
         // Iteratively distribute space, locking columns that hit bounds
-        let mut remaining_width = available_width;
-        let mut remaining_base: f32 = base_total;
+        let mut remaining_width = remaining_available;
+        let mut remaining_base = non_fixed_base;
 
         loop {
             let mut any_locked = false;
@@ -217,5 +257,62 @@ mod tests {
         // Proportions should still be maintained (1:2)
         let ratio = columns.widths()[0] / columns.widths()[1];
         assert!((ratio - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_set_width_marks_as_fixed() {
+        let mut columns = Columns::new(vec![100.0, 200.0]);
+
+        assert!(!columns.is_fixed(0));
+        assert!(!columns.is_fixed(1));
+
+        columns.set_width(0, 150.0);
+
+        assert!(columns.is_fixed(0));
+        assert!(!columns.is_fixed(1));
+        assert_eq!(columns.widths()[0], 150.0);
+    }
+
+    #[test]
+    fn test_set_width_clamps_to_bounds() {
+        let mut columns = Columns::new(vec![100.0, 200.0]);
+
+        // Below minimum
+        columns.set_width(0, 50.0);
+        assert_eq!(columns.widths()[0], MIN_COLUMN_WIDTH);
+
+        // Above maximum
+        columns.set_width(1, 1000.0);
+        assert_eq!(columns.widths()[1], MAX_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn test_fixed_columns_not_resized() {
+        let mut columns = Columns::new(vec![100.0, 100.0, 100.0]);
+
+        // Fix the middle column
+        columns.set_width(1, 200.0);
+
+        // Resize - fixed column should stay at 200
+        columns.resize(500.0);
+
+        assert_eq!(columns.widths()[1], 200.0);
+        // Other columns should share the remaining 300
+        let other_total = columns.widths()[0] + columns.widths()[2];
+        assert!((other_total - 300.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_resize_with_all_fixed() {
+        let mut columns = Columns::new(vec![100.0, 200.0]);
+
+        columns.set_width(0, 150.0);
+        columns.set_width(1, 250.0);
+
+        // Resize should have no effect
+        columns.resize(1000.0);
+
+        assert_eq!(columns.widths()[0], 150.0);
+        assert_eq!(columns.widths()[1], 250.0);
     }
 }

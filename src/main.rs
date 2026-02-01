@@ -7,7 +7,7 @@ mod virtual_table;
 use csv_source::CsvDataSource;
 use data_view::TableData;
 use iced::keyboard::{self, Key};
-use iced::mouse::ScrollDelta;
+use iced::widget::scrollable::Viewport;
 use iced::widget::{center, column, container, text};
 use iced::{window, Element, Fill, Size, Subscription, Task, Theme};
 use std::env;
@@ -21,9 +21,21 @@ fn main() -> iced::Result {
         .run()
 }
 
+/// State for an active column resize operation
+#[derive(Debug, Clone)]
+pub struct ColumnResizeState {
+    /// Index of the column being resized
+    pub column: usize,
+    /// X position where the drag started
+    pub start_x: f32,
+    /// Column width when drag started
+    pub start_width: f32,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
-    Scroll(ScrollDelta),
+    /// Scrollable viewport changed (for both horizontal and vertical scrolling)
+    ScrollTo(Viewport),
     WindowResized(Size),
     ArrowUp,
     ArrowDown,
@@ -31,6 +43,12 @@ pub enum Message {
     PageDown,
     Home,
     End,
+    /// Start resizing a column (column index, x position)
+    ColumnResizeStart(usize, f32),
+    /// Mouse moved during column resize (x position)
+    ColumnResizeMove(f32),
+    /// Finished resizing column
+    ColumnResizeEnd,
     NoOp,
 }
 
@@ -41,6 +59,7 @@ struct App {
     viewport_height: f32,
     viewport_width: f32,
     error: Option<String>,
+    column_resize: Option<ColumnResizeState>,
 }
 
 impl App {
@@ -56,6 +75,7 @@ impl App {
                     viewport_height: 600.0,
                     viewport_width: 800.0,
                     error: Some("Usage: mesalta <csv_file>".to_string()),
+                    column_resize: None,
                 },
                 Task::none(),
             );
@@ -76,6 +96,7 @@ impl App {
                     viewport_height: 600.0,
                     viewport_width: 800.0,
                     error: None,
+                    column_resize: None,
                 },
                 Task::none(),
             ),
@@ -87,6 +108,7 @@ impl App {
                     viewport_height: 600.0,
                     viewport_width: 800.0,
                     error: Some(format!("Failed to load CSV: {}", e)),
+                    column_resize: None,
                 },
                 Task::none(),
             ),
@@ -105,12 +127,14 @@ impl App {
         let visible_count = virtual_table::visible_row_count(self.viewport_height);
 
         match message {
-            Message::Scroll(delta) => {
-                let scroll_lines = match delta {
-                    ScrollDelta::Lines { y, .. } => -y as i32 * 3, // 3 rows per scroll line
-                    ScrollDelta::Pixels { y, .. } => (-y / virtual_table::ROW_HEIGHT) as i32,
-                };
-                self.scroll_by(scroll_lines, visible_count);
+            Message::ScrollTo(viewport) => {
+                let new_offset = virtual_table::viewport_to_row_offset(&viewport);
+                if let Some(data_source) = &mut self.data_source {
+                    // Ensure rows are loaded for the new scroll position
+                    let needed_rows = new_offset + visible_count + 10;
+                    data_source.ensure_rows_loaded(needed_rows);
+                }
+                self.scroll_offset = new_offset;
             }
             Message::WindowResized(size) => {
                 self.viewport_height = size.height;
@@ -145,6 +169,28 @@ impl App {
                     let max_offset = data_source.known_row_count().saturating_sub(visible_count / 2);
                     self.scroll_offset = max_offset;
                 }
+            }
+            Message::ColumnResizeStart(column, x) => {
+                if let Some(data_source) = &self.data_source {
+                    let current_width = data_source.columns().widths().get(column).copied().unwrap_or(100.0);
+                    self.column_resize = Some(ColumnResizeState {
+                        column,
+                        start_x: x,
+                        start_width: current_width,
+                    });
+                }
+            }
+            Message::ColumnResizeMove(x) => {
+                if let Some(resize_state) = &self.column_resize {
+                    let delta = x - resize_state.start_x;
+                    let new_width = resize_state.start_width + delta;
+                    if let Some(data_source) = &mut self.data_source {
+                        data_source.columns_mut().set_width(resize_state.column, new_width);
+                    }
+                }
+            }
+            Message::ColumnResizeEnd => {
+                self.column_resize = None;
             }
             Message::NoOp => {}
         }
@@ -214,9 +260,16 @@ impl App {
         }
 
         let visible_count = virtual_table::visible_row_count(self.viewport_height);
+        let total_rows = data_source.known_row_count();
 
         // Build the table view
-        let table_view = virtual_table::view(data_source.as_ref(), self.scroll_offset, self.viewport_height);
+        let table_view = virtual_table::view(
+            data_source.as_ref(),
+            self.scroll_offset,
+            self.viewport_height,
+            self.column_resize.as_ref(),
+            total_rows,
+        );
 
         // Build status bar
         let status_bar = virtual_table::status_bar(self.scroll_offset, visible_count, data_source.as_ref());
