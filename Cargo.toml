@@ -7,6 +7,7 @@ edition = "2024"
 iced = { version = "0.14", features = ["tokio", "canvas"] }
 csv = "1.3"
 anyhow = "1.0"
+apache-avro = { version = "0.21", features = ["snappy", "zstandard"] }
 
 [dev-dependencies]
 tempfile = "3"

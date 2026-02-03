@@ -1,9 +1,11 @@
+mod avro_source;
 mod columns;
 mod csv_source;
 mod data_source;
 mod data_view;
 mod virtual_table;
 
+use avro_source::AvroDataSource;
 use csv_source::CsvDataSource;
 use data_view::TableData;
 use iced::keyboard::{self, Key};
@@ -74,7 +76,7 @@ impl App {
                     scroll_offset: 0,
                     viewport_height: 600.0,
                     viewport_width: 800.0,
-                    error: Some("Usage: mesalta <csv_file>".to_string()),
+                    error: Some("Usage: mesalta <file.csv|file.avro>".to_string()),
                     column_resize: None,
                 },
                 Task::none(),
@@ -87,11 +89,22 @@ impl App {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        match CsvDataSource::new(&path) {
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase());
+
+        let result: Result<Box<dyn TableData>, Box<dyn std::error::Error>> = match extension.as_deref() {
+            Some("avro") => AvroDataSource::new(&path).map(|s| Box::new(s) as Box<dyn TableData>),
+            // Default to CSV for .csv files and unknown extensions
+            Some("csv") | Some(_) | None => CsvDataSource::new(&path).map(|s| Box::new(s) as Box<dyn TableData>),
+        };
+
+        match result {
             Ok(data_source) => (
                 Self {
                     file_name,
-                    data_source: Some(Box::new(data_source)),
+                    data_source: Some(data_source),
                     scroll_offset: 0,
                     viewport_height: 600.0,
                     viewport_width: 800.0,
@@ -107,7 +120,7 @@ impl App {
                     scroll_offset: 0,
                     viewport_height: 600.0,
                     viewport_width: 800.0,
-                    error: Some(format!("Failed to load CSV: {}", e)),
+                    error: Some(format!("Failed to load file: {}", e)),
                     column_resize: None,
                 },
                 Task::none(),
@@ -256,7 +269,7 @@ impl App {
         };
 
         if data_source.known_row_count() == 0 {
-            return center(text("No data in CSV file")).into();
+            return center(text("No data in file")).into();
         }
 
         let visible_count = virtual_table::visible_row_count(self.viewport_height);
