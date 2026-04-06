@@ -101,7 +101,7 @@ impl DataSource for CsvDataSource {
         self.eof_reached
     }
 
-    fn ensure_rows_loaded(&mut self, up_to: usize) -> bool {
+    fn ensure_rows_loaded(&mut self, _from: usize, up_to: usize) -> bool {
         if self.eof_reached || up_to <= self.rows.len() {
             return false;
         }
@@ -212,12 +212,12 @@ mod tests {
         assert!(!source.is_eof());
 
         // Request more rows
-        let loaded = source.ensure_rows_loaded(150);
+        let loaded = source.ensure_rows_loaded(0, 150);
         assert!(loaded);
         assert!(source.known_row_count() >= 150);
 
         // Load all remaining
-        source.ensure_rows_loaded(1000);
+        source.ensure_rows_loaded(0, 1000);
         assert_eq!(source.known_row_count(), 200);
         assert!(source.is_eof());
     }
@@ -284,7 +284,7 @@ mod tests {
         assert!(source.is_eof());
 
         // Should return false - nothing to load
-        let loaded = source.ensure_rows_loaded(10);
+        let loaded = source.ensure_rows_loaded(0, 10);
         assert!(!loaded);
     }
 

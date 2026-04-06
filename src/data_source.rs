@@ -5,15 +5,17 @@ pub trait DataSource {
     fn headers(&self) -> &[String];
 
     /// Get a single row by index, returns None if index is out of bounds
+    /// or if the row is not currently cached.
     fn get_row(&self, index: usize) -> Option<&Vec<String>>;
 
-    /// Number of rows currently loaded/known
+    /// Number of rows currently known to exist.
+    /// May increase as more data is discovered. Final when [`is_eof`] returns true.
     fn known_row_count(&self) -> usize;
 
     /// Whether we've reached the end of the data
     fn is_eof(&self) -> bool;
 
-    /// Ensure rows are loaded up to the given index.
+    /// Ensure rows in the range `[from..up_to)` are loaded and accessible via [`get_row`].
     /// Returns true if new rows were loaded.
-    fn ensure_rows_loaded(&mut self, up_to: usize) -> bool;
+    fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool;
 }

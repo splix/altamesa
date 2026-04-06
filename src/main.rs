@@ -16,6 +16,10 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() -> iced::Result {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
     iced::application(App::boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
@@ -143,9 +147,7 @@ impl App {
             Message::ScrollTo(viewport) => {
                 let new_offset = virtual_table::viewport_to_row_offset(&viewport);
                 if let Some(data_source) = &mut self.data_source {
-                    // Ensure rows are loaded for the new scroll position
-                    let needed_rows = new_offset + visible_count + 10;
-                    data_source.ensure_rows_loaded(needed_rows);
+                    data_source.ensure_rows_loaded(new_offset, new_offset + visible_count + 10);
                 }
                 self.scroll_offset = new_offset;
             }
@@ -171,13 +173,17 @@ impl App {
                 self.scroll_by(visible_count as i32, visible_count);
             }
             Message::Home => {
+                if let Some(data_source) = &mut self.data_source {
+                    data_source.ensure_rows_loaded(0, visible_count + 10);
+                }
                 self.scroll_offset = 0;
             }
             Message::End => {
                 if let Some(data_source) = &mut self.data_source {
-                    // Load all remaining rows to find the end
+                    // Scan forward to discover all blocks and find the total row count
                     while !data_source.is_eof() {
-                        data_source.ensure_rows_loaded(data_source.known_row_count() + 10000);
+                        let known = data_source.known_row_count();
+                        data_source.ensure_rows_loaded(known, known + 10000);
                     }
                     let max_offset = data_source.known_row_count().saturating_sub(visible_count / 2);
                     self.scroll_offset = max_offset;
@@ -215,8 +221,7 @@ impl App {
         let new_offset = (self.scroll_offset as i32 + delta_rows).max(0) as usize;
 
         if let Some(data_source) = &mut self.data_source {
-            let needed_rows = new_offset + visible_count + 10;
-            data_source.ensure_rows_loaded(needed_rows);
+            data_source.ensure_rows_loaded(new_offset, new_offset + visible_count + 10);
 
             let max_offset = if data_source.is_eof() {
                 data_source.known_row_count().saturating_sub(visible_count / 2)
