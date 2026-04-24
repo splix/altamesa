@@ -119,6 +119,7 @@ checksum = "a23eb6b1614318a8071c9b2521f36b424b2c83db5eb3a0fead4a6c0809af6e61"
 [[package]]
 name = "apache-avro"
 version = "0.22.0"
+source = "git+https://github.com/splix/avro-rs.git?branch=feat%2Freader-seek#a6c7563272484dcd71fc1584b7b574e6d401ccea"
 dependencies = [
  "bigdecimal",
  "bon",
