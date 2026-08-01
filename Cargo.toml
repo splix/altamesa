@@ -11,6 +11,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 #apache-avro = { version = "0.21", features = ["snappy", "zstandard"] }
 apache-avro = { git = "https://github.com/splix/avro-rs.git", branch = "feat/reader-seek", features = ["snappy", "zstandard"] }
+arrow = { version = "56", default-features = false }
+parquet = { version = "56", features = ["arrow"] }
 
 [dev-dependencies]
 tempfile = "3"

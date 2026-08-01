@@ -1,6 +1,14 @@
 pub const MIN_COLUMN_WIDTH: f32 = 80.0;
 pub const MAX_COLUMN_WIDTH: f32 = 500.0;
 
+/// How many rows data sources load at open to feed [`Columns::estimate`].
+pub const SAMPLE_ROWS: usize = 100;
+
+/// Approximate pixel width per character. Widths are estimated from text
+/// length rather than measured, so opening a file needs no font metrics.
+const CHAR_WIDTH: f32 = 8.0;
+const CELL_PADDING: f32 = 16.0;
+
 /// Manages column widths for table display.
 /// Supports proportional resizing while respecting min/max bounds.
 /// Columns can be "fixed" by user interaction, exempting them from auto-resize.
@@ -24,6 +32,30 @@ impl Columns {
             widths,
             fixed: vec![false; len],
         }
+    }
+
+    /// Estimate column widths from headers and a sample of rows, so files
+    /// open at a reasonable layout without scanning all content.
+    pub fn estimate(headers: &[String], sample: &[Vec<String>]) -> Self {
+        // Count characters, not bytes: non-ASCII text (Cyrillic, CJK) is
+        // multiple bytes per character and would inflate widths up to 4x
+        let mut max_chars: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+        for row in sample {
+            for (i, cell) in row.iter().enumerate() {
+                if i < max_chars.len() {
+                    max_chars[i] = max_chars[i].max(cell.chars().count());
+                }
+            }
+        }
+
+        let widths = max_chars
+            .iter()
+            .map(|&chars| {
+                ((chars as f32 * CHAR_WIDTH) + CELL_PADDING).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
+            })
+            .collect();
+
+        Self::new(widths)
     }
 
     /// Returns the current column widths.
@@ -143,6 +175,36 @@ impl Columns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_estimate_uses_longest_content() {
+        let headers = vec!["short".to_string(), "long".to_string()];
+        let sample = vec![vec!["x".to_string(), "a".repeat(50)]];
+
+        let columns = Columns::estimate(&headers, &sample);
+
+        assert!(columns.widths()[1] > columns.widths()[0]);
+    }
+
+    #[test]
+    fn test_estimate_respects_bounds() {
+        let headers = vec!["a".to_string(), "b".to_string()];
+        let sample = vec![vec!["1".to_string(), "x".repeat(200)]];
+
+        let columns = Columns::estimate(&headers, &sample);
+
+        assert_eq!(columns.widths()[0], MIN_COLUMN_WIDTH);
+        assert_eq!(columns.widths()[1], MAX_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn test_estimate_without_sample_uses_headers() {
+        let headers = vec!["a_rather_long_header_name".to_string()];
+
+        let columns = Columns::estimate(&headers, &[]);
+
+        assert!(columns.widths()[0] > MIN_COLUMN_WIDTH);
+    }
 
     #[test]
     fn test_new_columns() {

@@ -1,14 +1,10 @@
-use crate::columns::Columns;
+use crate::columns::{Columns, SAMPLE_ROWS};
 use crate::data_source::DataSource;
 use crate::data_view::DataView;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-const SAMPLE_ROWS: usize = 100;
-const MIN_COLUMN_WIDTH: f32 = 80.0;
-const MAX_COLUMN_WIDTH: f32 = 500.0;
-const CHAR_WIDTH: f32 = 8.0; // Approximate width per character
 const LOAD_BATCH_SIZE: usize = 1000;
 
 pub struct CsvDataSource {
@@ -32,9 +28,6 @@ impl CsvDataSource {
             .map(|h| h.to_string())
             .collect();
 
-        let num_columns = headers.len();
-        let mut max_widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-
         // Sample rows to estimate column widths
         let mut rows = Vec::new();
         let mut eof_reached = false;
@@ -42,13 +35,7 @@ impl CsvDataSource {
         for _ in 0..SAMPLE_ROWS {
             match reader.records().next() {
                 Some(Ok(record)) => {
-                    let row: Vec<String> = record.iter().map(|f| f.to_string()).collect();
-                    for (i, field) in row.iter().enumerate() {
-                        if i < max_widths.len() {
-                            max_widths[i] = max_widths[i].max(field.len());
-                        }
-                    }
-                    rows.push(row);
+                    rows.push(record.iter().map(|f| f.to_string()).collect());
                 }
                 Some(Err(e)) => return Err(Box::new(e)),
                 None => {
@@ -58,25 +45,9 @@ impl CsvDataSource {
             }
         }
 
-        let column_widths: Vec<f32> = max_widths
-            .iter()
-            .map(|&w| {
-                let width = (w as f32 * CHAR_WIDTH) + 16.0;
-                width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
-            })
-            .collect();
-
-        let column_widths = if column_widths.len() < num_columns {
-            let mut widths = column_widths;
-            widths.resize(num_columns, MIN_COLUMN_WIDTH);
-            widths
-        } else {
-            column_widths
-        };
-
         Ok(Self {
+            columns: Columns::estimate(&headers, &rows),
             headers,
-            columns: Columns::new(column_widths),
             rows,
             reader: if eof_reached { None } else { Some(reader) },
             eof_reached,
@@ -149,6 +120,7 @@ impl DataView for CsvDataSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH};
     use std::io::Write;
     use tempfile::NamedTempFile;
 

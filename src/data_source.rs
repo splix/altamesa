@@ -19,3 +19,10 @@ pub trait DataSource {
     /// Returns true if new rows were loaded.
     fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool;
 }
+
+/// Shared placeholder for binary cells. Blobs render as their size so the
+/// same data looks identical in every format, and because dumping
+/// multi-megabyte values into the UI is unreadable and expensive.
+pub fn bytes_placeholder(len: usize) -> String {
+    format!("<{} bytes>", len)
+}

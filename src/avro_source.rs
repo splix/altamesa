@@ -1,5 +1,5 @@
-use crate::columns::Columns;
-use crate::data_source::DataSource;
+use crate::columns::{Columns, SAMPLE_ROWS};
+use crate::data_source::{bytes_placeholder, DataSource};
 use crate::data_view::DataView;
 use apache_avro::types::Value;
 use apache_avro::{BlockPosition, Reader};
@@ -7,11 +7,6 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::time::Instant;
-
-const SAMPLE_ROWS: usize = 100;
-const MIN_COLUMN_WIDTH: f32 = 80.0;
-const MAX_COLUMN_WIDTH: f32 = 500.0;
-const CHAR_WIDTH: f32 = 8.0;
 
 /// Read-ahead chunk: when loading, read at least this many rows
 /// so the cache stays warm for nearby scrolling.
@@ -48,9 +43,6 @@ impl AvroDataSource {
 
         let headers = extract_headers_from_schema(reader.writer_schema());
 
-        let num_columns = headers.len();
-        let mut max_widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-
         let mut rows = Vec::new();
         let mut eof_reached = false;
         let mut block_index = Vec::new();
@@ -60,13 +52,7 @@ impl AvroDataSource {
             match reader.next() {
                 Some(Ok(value)) => {
                     track_new_block(&reader, &mut block_index, &mut total_indexed_rows);
-                    let row = avro_value_to_row(&value, &headers);
-                    for (i, field) in row.iter().enumerate() {
-                        if i < max_widths.len() {
-                            max_widths[i] = max_widths[i].max(field.len());
-                        }
-                    }
-                    rows.push(row);
+                    rows.push(avro_value_to_row(&value, &headers));
                 }
                 Some(Err(e)) => return Err(Box::new(e)),
                 None => {
@@ -75,22 +61,6 @@ impl AvroDataSource {
                 }
             }
         }
-
-        let column_widths: Vec<f32> = max_widths
-            .iter()
-            .map(|&w| {
-                let width = (w as f32 * CHAR_WIDTH) + 16.0;
-                width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
-            })
-            .collect();
-
-        let column_widths = if column_widths.len() < num_columns {
-            let mut widths = column_widths;
-            widths.resize(num_columns, MIN_COLUMN_WIDTH);
-            widths
-        } else {
-            column_widths
-        };
 
         let reader_position = rows.len();
 
@@ -104,8 +74,8 @@ impl AvroDataSource {
 
         Ok(Self {
             reader,
+            columns: Columns::estimate(&headers, &rows),
             headers,
-            columns: Columns::new(column_widths),
             block_index,
             total_indexed_rows,
             cache_start: 0,
@@ -379,9 +349,9 @@ fn avro_value_to_string(value: &Value) -> String {
         Value::Long(l) => l.to_string(),
         Value::Float(f) => f.to_string(),
         Value::Double(d) => d.to_string(),
-        Value::Bytes(b) => format!("<{} bytes>", b.len()),
+        Value::Bytes(b) => bytes_placeholder(b.len()),
         Value::String(s) => s.clone(),
-        Value::Fixed(_, b) => format!("<{} bytes>", b.len()),
+        Value::Fixed(_, b) => bytes_placeholder(b.len()),
         Value::Enum(_, s) => s.clone(),
         Value::Union(_, inner) => avro_value_to_string(inner),
         Value::Array(arr) => {
@@ -485,6 +455,7 @@ impl DataView for AvroDataSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::MIN_COLUMN_WIDTH;
     use apache_avro::types::Record;
     use apache_avro::{Schema, Writer};
     use std::io::Write;
@@ -789,7 +760,9 @@ mod tests {
             vec![vec![
                 ("bool_field", Value::Boolean(true)),
                 ("long_field", Value::Long(9999999999i64)),
-                ("double_field", Value::Double(3.14159)),
+                // A value needing full f64 precision, so a formatter that
+                // loses digits (e.g. via f32) fails this test
+                ("double_field", Value::Double(0.1234567890123456)),
                 ("bytes_field", Value::Bytes(vec![1, 2, 3, 4])),
             ]],
         );
@@ -799,7 +772,7 @@ mod tests {
 
         assert_eq!(row[0], "true");
         assert_eq!(row[1], "9999999999");
-        assert!(row[2].starts_with("3.14"));
+        assert_eq!(row[2], "0.1234567890123456");
         assert_eq!(row[3], "<4 bytes>");
     }
 }

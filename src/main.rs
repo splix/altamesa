@@ -3,11 +3,13 @@ mod columns;
 mod csv_source;
 mod data_source;
 mod data_view;
+mod parquet_source;
 mod virtual_table;
 
 use avro_source::AvroDataSource;
 use csv_source::CsvDataSource;
 use data_view::TableData;
+use parquet_source::ParquetDataSource;
 use iced::keyboard::{self, Key};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{center, column, container, text};
@@ -80,7 +82,7 @@ impl App {
                     scroll_offset: 0,
                     viewport_height: 600.0,
                     viewport_width: 800.0,
-                    error: Some("Usage: mesalta <file.csv|file.avro>".to_string()),
+                    error: Some("Usage: mesalta <file.csv|file.avro|file.parquet>".to_string()),
                     column_resize: None,
                 },
                 Task::none(),
@@ -100,6 +102,9 @@ impl App {
 
         let result: Result<Box<dyn TableData>, Box<dyn std::error::Error>> = match extension.as_deref() {
             Some("avro") => AvroDataSource::new(&path).map(|s| Box::new(s) as Box<dyn TableData>),
+            Some("parquet") | Some("pq") => {
+                ParquetDataSource::new(&path).map(|s| Box::new(s) as Box<dyn TableData>)
+            }
             // Default to CSV for .csv files and unknown extensions
             Some("csv") | Some(_) | None => CsvDataSource::new(&path).map(|s| Box::new(s) as Box<dyn TableData>),
         };
@@ -185,7 +190,13 @@ impl App {
                         let known = data_source.known_row_count();
                         data_source.ensure_rows_loaded(known, known + 10000);
                     }
-                    let max_offset = data_source.known_row_count().saturating_sub(visible_count / 2);
+                    let total = data_source.known_row_count();
+                    let max_offset = total.saturating_sub(visible_count / 2);
+                    // Sources that know the total upfront (Parquet) skip the
+                    // scan above, so the tail may not be cached yet. Clamp to
+                    // the total: requesting past it would fail the sources'
+                    // already-cached check and force a reload on every press
+                    data_source.ensure_rows_loaded(max_offset, total.min(max_offset + visible_count + 10));
                     self.scroll_offset = max_offset;
                 }
             }
