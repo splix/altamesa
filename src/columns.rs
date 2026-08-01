@@ -37,13 +37,15 @@ impl Columns {
     /// Estimate column widths from headers and a sample of rows, so files
     /// open at a reasonable layout without scanning all content.
     pub fn estimate(headers: &[String], sample: &[Vec<String>]) -> Self {
-        // Count characters, not bytes: non-ASCII text (Cyrillic, CJK) is
-        // multiple bytes per character and would inflate widths up to 4x
-        let mut max_chars: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+        // Measure display columns, not bytes or chars: multi-byte text
+        // (Cyrillic) must not inflate the estimate, while double-width
+        // glyphs (CJK) need twice the room
+        use unicode_width::UnicodeWidthStr;
+        let mut max_chars: Vec<usize> = headers.iter().map(|h| h.width()).collect();
         for row in sample {
             for (i, cell) in row.iter().enumerate() {
                 if i < max_chars.len() {
-                    max_chars[i] = max_chars[i].max(cell.chars().count());
+                    max_chars[i] = max_chars[i].max(cell.width());
                 }
             }
         }
@@ -195,6 +197,18 @@ mod tests {
 
         assert_eq!(columns.widths()[0], MIN_COLUMN_WIDTH);
         assert_eq!(columns.widths()[1], MAX_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn test_estimate_counts_display_width() {
+        // 5 CJK glyphs render as 10 columns — same as 10 ASCII chars —
+        // while their UTF-8 byte count (15) must not matter
+        let headers = vec!["a".to_string(), "b".to_string()];
+        let sample = vec![vec!["漢字漢字漢".to_string(), "abcdefghij".to_string()]];
+
+        let columns = Columns::estimate(&headers, &sample);
+
+        assert_eq!(columns.widths()[0], columns.widths()[1]);
     }
 
     #[test]

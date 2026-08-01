@@ -13,6 +13,7 @@ pub trait DataView {
 
 /// Combined trait for types that provide both data access and view configuration.
 /// Used for storing trait objects that need both capabilities.
-pub trait TableData: DataSource + DataView {}
+/// `Send` because loading runs on a worker thread while the UI renders.
+pub trait TableData: DataSource + DataView + Send {}
 
-impl<T: DataSource + DataView> TableData for T {}
+impl<T: DataSource + DataView + Send> TableData for T {}

@@ -1,8 +1,8 @@
 use crate::columns::{Columns, SAMPLE_ROWS};
-use crate::data_source::{bytes_placeholder, DataSource};
+use crate::data_source::{format_bytes, DataSource};
 use crate::data_view::DataView;
+use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
-use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
@@ -13,10 +13,6 @@ use parquet::errors::ParquetError;
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
-
-/// Rows decoded past the requested window so nearby forward scrolling
-/// hits the cache instead of rebuilding a reader.
-const READ_AHEAD_ROWS: usize = 10_000;
 
 /// Rows decoded before the requested window. Without it, scrolling upward
 /// would fall just below the cache on every step and reload per row.
@@ -40,10 +36,7 @@ pub struct ParquetDataSource {
     /// global row offsets to row groups.
     row_group_sizes: Vec<usize>,
     total_rows: usize,
-    /// Global row index of the first element in `rows`.
-    cache_start: usize,
-    /// Sliding window of decoded rows.
-    rows: Vec<Vec<String>>,
+    cache: RowCache,
 }
 
 impl ParquetDataSource {
@@ -72,12 +65,11 @@ impl ParquetDataSource {
             columns: Columns::new(Vec::new()),
             row_group_sizes,
             total_rows,
-            cache_start: 0,
-            rows: Vec::new(),
+            cache: RowCache::new(),
         };
 
         source.load_window(0, SAMPLE_ROWS)?;
-        let columns = Columns::estimate(&source.headers, &source.rows);
+        let columns = Columns::estimate(&source.headers, source.cache.rows());
         source.columns = columns;
 
         tracing::debug!(
@@ -147,8 +139,8 @@ impl ParquetDataSource {
             return Ok(false);
         }
 
-        self.rows = self.decode_rows(from, up_to)?;
-        self.cache_start = from;
+        let rows = self.decode_rows(from, up_to)?;
+        self.cache.replace(from, rows);
         Ok(true)
     }
 
@@ -157,20 +149,14 @@ impl ParquetDataSource {
     /// re-decoding thousands of already-formatted rows on every forward
     /// scroll step.
     fn extend_forward(&mut self, keep_from: usize, window_end: usize) -> Result<bool, ParquetError> {
-        let cache_end = self.cache_start + self.rows.len();
-        let mut appended = self.decode_rows(cache_end, window_end)?;
+        let appended = self.decode_rows(self.cache.end(), window_end)?;
         let loaded = !appended.is_empty();
-        self.rows.append(&mut appended);
-
-        let evict = keep_from - self.cache_start;
-        if evict > 0 {
-            self.rows.drain(..evict);
-            self.cache_start = keep_from;
-        }
+        self.cache.append(appended);
+        self.cache.evict_before(keep_from);
         Ok(loaded)
     }
 
-    /// Prepend rows `[window_start..cache_start)` to the cache, keeping the
+    /// Prepend rows `[window_start..cache start)` to the cache, keeping the
     /// overlap, then drop rows past `window_end` to bound cache memory
     /// during long backward scrolls.
     fn extend_backward(
@@ -178,12 +164,10 @@ impl ParquetDataSource {
         window_start: usize,
         window_end: usize,
     ) -> Result<bool, ParquetError> {
-        let mut prepended = self.decode_rows(window_start, self.cache_start)?;
+        let prepended = self.decode_rows(window_start, self.cache.start())?;
         let loaded = !prepended.is_empty();
-        prepended.append(&mut self.rows);
-        self.rows = prepended;
-        self.cache_start = window_start;
-        self.rows.truncate(window_end - self.cache_start);
+        self.cache.prepend(window_start, prepended);
+        self.cache.truncate_end(window_end);
         Ok(loaded)
     }
 
@@ -244,11 +228,21 @@ fn append_batch(batch: &RecordBatch, rows: &mut Vec<Vec<String>>) -> Result<(), 
 
 /// How one column renders its cells.
 enum CellFormatter<'a> {
-    /// Binary blobs render as a size placeholder — a hex dump of a
-    /// multi-megabyte value is unreadable and expensive to build.
-    /// Owned because dictionary-encoded binary is decoded to plain
-    /// binary first.
-    ByteLength(ArrayRef),
+    /// Binary values bypass arrow's hex formatter and go through the shared
+    /// [`format_bytes`] rule instead, so bytes look the same as in other
+    /// file formats. `format_bytes` sizes a value from the slice length —
+    /// which comes from offsets, never the content buffer — so long blobs
+    /// cost nothing to render as a size hint.
+    Binary {
+        /// The original column, for null checks.
+        column: &'a ArrayRef,
+        /// Plain binary array holding the values.
+        values: ArrayRef,
+        /// Per-row index into `values` for dictionary-encoded columns:
+        /// resolving through the keys avoids materializing every blob,
+        /// which is what a dictionary-to-plain cast would do.
+        keys: Option<Vec<usize>>,
+    },
     /// Everything else goes through arrow's formatter, which handles
     /// timestamps, dates, decimals, and nested types.
     Display(ArrayFormatter<'a>),
@@ -256,22 +250,39 @@ enum CellFormatter<'a> {
 
 impl<'a> CellFormatter<'a> {
     fn new(column: &'a ArrayRef, options: &'a FormatOptions<'a>) -> Result<Self, ArrowError> {
-        if let Some(binary) = as_binary_column(column)? {
-            return Ok(Self::ByteLength(binary));
+        match column.data_type() {
+            data_type if is_binary(data_type) => Ok(Self::Binary {
+                column,
+                values: column.clone(),
+                keys: None,
+            }),
+            DataType::Dictionary(_, value_type) if is_binary(value_type) => {
+                let dictionary = column.as_any_dictionary();
+                Ok(Self::Binary {
+                    column,
+                    values: dictionary.values().clone(),
+                    keys: Some(dictionary.normalized_keys()),
+                })
+            }
+            _ => Ok(Self::Display(ArrayFormatter::try_new(
+                column.as_ref(),
+                options,
+            )?)),
         }
-        Ok(Self::Display(ArrayFormatter::try_new(
-            column.as_ref(),
-            options,
-        )?))
     }
 
     fn cell(&self, row: usize) -> String {
         match self {
-            Self::ByteLength(array) => {
-                if array.is_null(row) {
+            Self::Binary {
+                column,
+                values,
+                keys,
+            } => {
+                if column.is_null(row) {
                     String::new()
                 } else {
-                    bytes_placeholder(byte_length(array, row))
+                    let index = keys.as_ref().map_or(row, |keys| keys[row]);
+                    format_bytes(byte_value(values, index))
                 }
             }
             Self::Display(formatter) => formatter.value(row).to_string(),
@@ -289,25 +300,15 @@ fn is_binary(data_type: &DataType) -> bool {
     )
 }
 
-/// Resolve a column to its plain binary form when it holds binary data,
-/// directly or behind dictionary encoding. `None` for non-binary columns.
-fn as_binary_column(column: &ArrayRef) -> Result<Option<ArrayRef>, ArrowError> {
-    match column.data_type() {
-        data_type if is_binary(data_type) => Ok(Some(column.clone())),
-        DataType::Dictionary(_, value_type) if is_binary(value_type) => {
-            Ok(Some(cast(column.as_ref(), value_type)?))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn byte_length(array: &ArrayRef, row: usize) -> usize {
+/// Value slice built from the offsets buffer alone — taking it reads no
+/// content, so a size-only render of a huge blob stays free.
+fn byte_value(array: &ArrayRef, row: usize) -> &[u8] {
     match array.data_type() {
-        DataType::Binary => array.as_binary::<i32>().value(row).len(),
-        DataType::LargeBinary => array.as_binary::<i64>().value(row).len(),
-        DataType::BinaryView => array.as_binary_view().value(row).len(),
-        DataType::FixedSizeBinary(size) => *size as usize,
-        _ => 0,
+        DataType::Binary => array.as_binary::<i32>().value(row),
+        DataType::LargeBinary => array.as_binary::<i64>().value(row),
+        DataType::BinaryView => array.as_binary_view().value(row),
+        DataType::FixedSizeBinary(_) => array.as_fixed_size_binary().value(row),
+        _ => &[],
     }
 }
 
@@ -317,10 +318,7 @@ impl DataSource for ParquetDataSource {
     }
 
     fn get_row(&self, index: usize) -> Option<&Vec<String>> {
-        if index < self.cache_start {
-            return None;
-        }
-        self.rows.get(index - self.cache_start)
+        self.cache.get(index)
     }
 
     fn known_row_count(&self) -> usize {
@@ -334,32 +332,32 @@ impl DataSource for ParquetDataSource {
     }
 
     fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool {
-        let cache_end = self.cache_start + self.rows.len();
-        if from >= self.cache_start && up_to.min(self.total_rows) <= cache_end {
+        // Callers routinely ask beyond the end; the total is always exact
+        if self.cache.covers(from, up_to.min(self.total_rows)) {
             return false;
         }
 
         tracing::debug!(
             from,
             up_to,
-            cache_start = self.cache_start,
-            cache_end,
+            cache_start = self.cache.start(),
+            cache_end = self.cache.end(),
             "ensure_rows_loaded: cache miss"
         );
 
         let window_start = from.saturating_sub(READ_BEHIND_ROWS);
         let window_end = up_to.max(from + READ_AHEAD_ROWS).min(self.total_rows);
 
-        let result = if self.rows.is_empty() {
+        let result = if self.cache.is_empty() {
             self.load_window(window_start, window_end)
-        } else if window_start >= self.cache_start
-            && window_start <= cache_end
-            && window_end > cache_end
+        } else if window_start >= self.cache.start()
+            && window_start <= self.cache.end()
+            && window_end > self.cache.end()
         {
             self.extend_forward(window_start, window_end)
-        } else if window_end >= self.cache_start
-            && window_end <= cache_end
-            && window_start < self.cache_start
+        } else if window_end >= self.cache.start()
+            && window_end <= self.cache.end()
+            && window_start < self.cache.start()
         {
             self.extend_backward(window_start, window_end)
         } else {
@@ -391,8 +389,8 @@ mod tests {
     use super::*;
     use crate::columns::MIN_COLUMN_WIDTH;
     use arrow::array::{
-        BinaryArray, BooleanArray, DictionaryArray, Float64Array, Int32Array, Int64Array,
-        StringArray, TimestampMillisecondArray,
+        BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Float64Array, Int32Array,
+        Int64Array, StringArray, TimestampMillisecondArray,
     };
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
@@ -582,7 +580,51 @@ mod tests {
         assert_eq!(row[1], "9999999999");
         assert_eq!(row[2], "0.1234567890123456");
         assert!(row[3].starts_with("1970-01-01T00:00:00"));
-        assert_eq!(row[4], "<4 bytes>");
+        assert_eq!(row[4], "01020304");
+    }
+
+    #[test]
+    fn test_binary_lengths() {
+        let short = vec![1u8, 2, 3, 4];
+        let digest = vec![0x5au8; 32];
+        let blob = vec![0u8; 4096];
+        let values = BinaryArray::from_vec(vec![&short, &digest, &blob]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("data", Arc::new(values) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(source.get_row(0).unwrap()[0], "01020304");
+        assert_eq!(source.get_row(1).unwrap()[0], "5a".repeat(32));
+        assert_eq!(source.get_row(2).unwrap()[0], "<4096 bytes>");
+    }
+
+    #[test]
+    fn test_fixed_size_binary_as_hex() {
+        // UUID-sized values must show their content, not just a size hint
+        let values =
+            FixedSizeBinaryArray::try_from_iter(vec![[0xabu8; 16], [0x01u8; 16]].into_iter())
+                .unwrap();
+        let batch =
+            RecordBatch::try_from_iter(vec![("uuid", Arc::new(values) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(source.get_row(0).unwrap()[0], "ab".repeat(16));
+        assert_eq!(source.get_row(1).unwrap()[0], "01".repeat(16));
+    }
+
+    #[test]
+    fn test_long_fixed_size_binary_as_size_hint() {
+        // Longer than MAX_HEX_BYTES: the size comes from the type itself
+        let values =
+            FixedSizeBinaryArray::try_from_iter(vec![[0xffu8; 64]].into_iter()).unwrap();
+        let batch =
+            RecordBatch::try_from_iter(vec![("sig", Arc::new(values) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(source.get_row(0).unwrap()[0], "<64 bytes>");
     }
 
     #[test]
@@ -595,9 +637,9 @@ mod tests {
         let file = write_parquet(&batch, 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(source.get_row(0).unwrap()[0], "<4 bytes>");
-        assert_eq!(source.get_row(1).unwrap()[0], "<2 bytes>");
-        assert_eq!(source.get_row(2).unwrap()[0], "<4 bytes>");
+        assert_eq!(source.get_row(0).unwrap()[0], "01020304");
+        assert_eq!(source.get_row(1).unwrap()[0], "0506");
+        assert_eq!(source.get_row(2).unwrap()[0], "01020304");
     }
 
     #[test]

@@ -20,9 +20,50 @@ pub trait DataSource {
     fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool;
 }
 
-/// Shared placeholder for binary cells. Blobs render as their size so the
-/// same data looks identical in every format, and because dumping
-/// multi-megabyte values into the UI is unreadable and expensive.
-pub fn bytes_placeholder(len: usize) -> String {
-    format!("<{} bytes>", len)
+/// Byte arrays up to this length render as hex, so standard fixed-size
+/// values — hashes (SHA-256 is 32 bytes), UUIDs, addresses — stay readable.
+const MAX_HEX_BYTES: usize = 32;
+
+/// Shared display form for binary cell values, so the same data looks
+/// identical in every file format: short values as hex, anything longer as
+/// a size placeholder — dumping large blobs into the UI is unreadable and
+/// expensive. The size hint reads only the slice length, so callers may
+/// pass a slice into a huge buffer without paying for its content.
+pub fn format_bytes(bytes: &[u8]) -> String {
+    if bytes.len() > MAX_HEX_BYTES {
+        return format!("<{} bytes>", bytes.len());
+    }
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{:02x}", byte).expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_short_bytes_as_hex() {
+        assert_eq!(format_bytes(&[0x01, 0xab, 0xff]), "01abff");
+    }
+
+    #[test]
+    fn test_empty_bytes() {
+        assert_eq!(format_bytes(&[]), "");
+    }
+
+    #[test]
+    fn test_sha256_sized_bytes_as_hex() {
+        let digest = [0x5au8; 32];
+        assert_eq!(format_bytes(&digest), "5a".repeat(32));
+    }
+
+    #[test]
+    fn test_long_bytes_as_size_hint() {
+        let blob = [0u8; 33];
+        assert_eq!(format_bytes(&blob), "<33 bytes>");
+    }
 }

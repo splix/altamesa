@@ -1,19 +1,13 @@
 use crate::columns::{Columns, SAMPLE_ROWS};
-use crate::data_source::{bytes_placeholder, DataSource};
+use crate::data_source::{format_bytes, DataSource};
 use crate::data_view::DataView;
+use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use apache_avro::types::Value;
 use apache_avro::{BlockPosition, Reader};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::time::Instant;
-
-/// Read-ahead chunk: when loading, read at least this many rows
-/// so the cache stays warm for nearby scrolling.
-/// Note: for files with very small blocks (few rows per block) each row
-/// incurs block-level overhead (decompression, sync marker check), so this
-/// value trades startup latency for scroll smoothness.
-const READ_AHEAD_ROWS: usize = 10_000;
 
 /// Maximum rows to keep in the sliding cache.
 const MAX_CACHE_ROWS: usize = 50_000;
@@ -27,10 +21,7 @@ pub struct AvroDataSource {
     block_index: Vec<BlockPosition>,
     /// Cached sum of all block message_counts — updated whenever block_index grows.
     total_indexed_rows: usize,
-    /// Global row index of the first element in `rows`.
-    cache_start: usize,
-    /// Sliding window of decoded rows.
-    rows: Vec<Vec<String>>,
+    cache: RowCache,
     /// Global row index the reader will yield next.
     reader_position: usize,
     eof_reached: bool,
@@ -72,14 +63,17 @@ impl AvroDataSource {
             "AvroDataSource::new complete"
         );
 
+        let columns = Columns::estimate(&headers, &rows);
+        let mut cache = RowCache::new();
+        cache.replace(0, rows);
+
         Ok(Self {
             reader,
-            columns: Columns::estimate(&headers, &rows),
+            columns,
             headers,
             block_index,
             total_indexed_rows,
-            cache_start: 0,
-            rows,
+            cache,
             reader_position,
             eof_reached,
         })
@@ -105,11 +99,11 @@ impl AvroDataSource {
 
     /// Read up to `count` rows forward from the current reader position into the cache.
     ///
-    /// Does NOT evict — the caller is responsible for calling [`evict_if_needed`]
+    /// Does NOT evict — the caller is responsible for shrinking the cache
     /// afterward, because only the caller knows which rows the user is viewing.
     fn read_forward(&mut self, count: usize) -> bool {
         let start = Instant::now();
-        let initial_len = self.rows.len();
+        let initial_len = self.cache.len();
         let target = initial_len + count;
         let mut loaded = false;
 
@@ -119,13 +113,12 @@ impl AvroDataSource {
         // allocated, we read only their length, then they are dropped.
         // A future optimisation would be a schema-aware decoder that skips
         // unneeded fields at the binary level.
-        while self.rows.len() < target {
+        while self.cache.len() < target {
             match self.reader.next() {
                 Some(Ok(value)) => {
                     track_new_block(&self.reader, &mut self.block_index, &mut self.total_indexed_rows);
                     self.reader_position += 1;
-                    let row = avro_value_to_row(&value, &self.headers);
-                    self.rows.push(row);
+                    self.cache.push(avro_value_to_row(&value, &self.headers));
                     loaded = true;
                 }
                 Some(Err(_)) => {
@@ -139,34 +132,17 @@ impl AvroDataSource {
             }
         }
 
-        let rows_read = self.rows.len() - initial_len;
+        let rows_read = self.cache.len() - initial_len;
         tracing::debug!(
             rows_read,
-            cache_start = self.cache_start,
-            cache_len = self.rows.len(),
+            cache_start = self.cache.start(),
+            cache_len = self.cache.len(),
             reader_pos = self.reader_position,
             elapsed_ms = start.elapsed().as_millis() as u64,
             "read_forward"
         );
 
         loaded
-    }
-
-    /// Evict rows to keep the cache within MAX_CACHE_ROWS,
-    /// but never evict `keep_from` or later rows.
-    fn evict_if_needed(&mut self, keep_from: usize) {
-        if self.rows.len() <= MAX_CACHE_ROWS {
-            return;
-        }
-        // Only evict rows before the current view
-        let safe_to_evict = keep_from.saturating_sub(self.cache_start);
-        let need_to_evict = self.rows.len() - MAX_CACHE_ROWS;
-        let evict = safe_to_evict.min(need_to_evict);
-        if evict > 0 {
-            self.rows.drain(..evict);
-            self.cache_start += evict;
-            tracing::debug!(evict, cache_start = self.cache_start, "evicted rows");
-        }
     }
 
     /// Seek to the block containing `from` and load rows into the cache.
@@ -177,11 +153,10 @@ impl AvroDataSource {
         }
 
         let start = Instant::now();
-        let cache_end = self.cache_start + self.rows.len();
 
         // If `from` is just below the current cache, seek and prepend
         // rather than throwing everything away
-        if from < self.cache_start && self.cache_start.saturating_sub(from) <= READ_AHEAD_ROWS {
+        if from < self.cache.start() && self.cache.start().saturating_sub(from) <= READ_AHEAD_ROWS {
             if let Some((block_idx, skip)) = self.find_block_for_row(from) {
                 let offset = self.block_index[block_idx].offset;
                 tracing::debug!(from, block_idx, skip, offset, "load_window: prepending backward");
@@ -194,8 +169,8 @@ impl AvroDataSource {
                             None => return false,
                         }
                     }
-                    // Read the gap between `from` and `cache_start`
-                    let gap = self.cache_start - from;
+                    // Read the gap between `from` and the cache start
+                    let gap = self.cache.start() - from;
                     let mut prepend = Vec::with_capacity(gap);
                     for _ in 0..gap {
                         match self.reader.next() {
@@ -207,13 +182,14 @@ impl AvroDataSource {
                             None => break,
                         }
                     }
-                    if !prepend.is_empty() {
-                        prepend.append(&mut self.rows);
-                        self.rows = prepend;
-                        self.cache_start = from;
-                        // Reader is now at old cache_start; reposition to cache end
-                        // so future forward reads work. Seek to last known position.
-                        self.reader_position = self.cache_start + self.rows.len();
+                    // A partial gap read would leave a hole in the window;
+                    // fall through to the full reload instead
+                    if prepend.len() == gap {
+                        self.cache.prepend(from, prepend);
+                        // The reader physically sits at the old cache start
+                        // after the gap read; seek it back to the cache end
+                        // so future forward reads append the right rows
+                        self.reader_position = from + gap;
                         self.reposition_reader();
                         return true;
                     }
@@ -237,8 +213,7 @@ impl AvroDataSource {
                 }
             }
             self.reader_position = from;
-            self.rows.clear();
-            self.cache_start = from;
+            self.cache.replace(from, Vec::new());
             let read_count = (up_to.saturating_sub(from)).max(READ_AHEAD_ROWS);
             return self.read_forward(read_count);
         }
@@ -266,16 +241,15 @@ impl AvroDataSource {
             }
         }
 
-        self.rows.clear();
-        self.cache_start = from;
+        self.cache.replace(from, Vec::new());
         let read_count = (up_to.saturating_sub(from)).max(READ_AHEAD_ROWS);
         self.read_forward(read_count)
     }
 
-    /// Reposition the reader to `reader_position` by seeking to the
-    /// containing block and skipping within it.
+    /// Seek the reader to the cache end by seeking to the containing block
+    /// and skipping within it, so forward reads continue from there.
     fn reposition_reader(&mut self) {
-        let target = self.cache_start + self.rows.len();
+        let target = self.cache.end();
         if self.reader_position == target {
             return;
         }
@@ -295,16 +269,19 @@ impl AvroDataSource {
 }
 
 /// Append the reader's current block to the index if it's a new one.
+/// Blocks are only ever discovered in file order, so a block at or before
+/// the last indexed offset is a revisit after a backward seek — appending
+/// it again would corrupt the index ordering and double-count its rows.
 fn track_new_block<R: std::io::Read + std::io::Seek>(
     reader: &Reader<R>,
     block_index: &mut Vec<BlockPosition>,
     total_indexed_rows: &mut usize,
 ) {
-    if let Some(pos) = reader.current_block() {
-        if block_index.last().map_or(true, |last| last.offset != pos.offset) {
-            *total_indexed_rows += pos.message_count;
-            block_index.push(pos);
-        }
+    if let Some(pos) = reader.current_block()
+        && block_index.last().is_none_or(|last| pos.offset > last.offset)
+    {
+        *total_indexed_rows += pos.message_count;
+        block_index.push(pos);
     }
 }
 
@@ -349,9 +326,9 @@ fn avro_value_to_string(value: &Value) -> String {
         Value::Long(l) => l.to_string(),
         Value::Float(f) => f.to_string(),
         Value::Double(d) => d.to_string(),
-        Value::Bytes(b) => bytes_placeholder(b.len()),
+        Value::Bytes(b) => format_bytes(b),
         Value::String(s) => s.clone(),
-        Value::Fixed(_, b) => bytes_placeholder(b.len()),
+        Value::Fixed(_, b) => format_bytes(b),
         Value::Enum(_, s) => s.clone(),
         Value::Union(_, inner) => avro_value_to_string(inner),
         Value::Array(arr) => {
@@ -394,10 +371,7 @@ impl DataSource for AvroDataSource {
     }
 
     fn get_row(&self, index: usize) -> Option<&Vec<String>> {
-        if index < self.cache_start {
-            return None;
-        }
-        self.rows.get(index - self.cache_start)
+        self.cache.get(index)
     }
 
     fn known_row_count(&self) -> usize {
@@ -409,35 +383,41 @@ impl DataSource for AvroDataSource {
     }
 
     fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool {
-        let cache_end = self.cache_start + self.rows.len();
+        // Once at EOF the total is final, so a request past it is satisfied
+        // by the cached tail — callers routinely ask beyond the end
+        let up_to = if self.eof_reached {
+            up_to.min(self.total_indexed_rows)
+        } else {
+            up_to
+        };
 
-        // Already cached
-        if from >= self.cache_start && up_to <= cache_end {
+        if self.cache.covers(from, up_to) {
             return false;
         }
 
+        let cache_end = self.cache.end();
         tracing::debug!(
             from,
             up_to,
-            cache_start = self.cache_start,
+            cache_start = self.cache.start(),
             cache_end,
             reader_pos = self.reader_position,
             "ensure_rows_loaded: cache miss"
         );
 
         // Can extend forward from current cache
-        if from >= self.cache_start && from <= cache_end && self.reader_position == cache_end {
+        if from >= self.cache.start() && from <= cache_end && self.reader_position == cache_end {
             let read_count = (up_to.saturating_sub(cache_end)).max(READ_AHEAD_ROWS);
             tracing::debug!(read_count, "ensure_rows_loaded: extending forward");
             let result = self.read_forward(read_count);
-            self.evict_if_needed(from);
+            self.cache.evict_to_limit(MAX_CACHE_ROWS, from);
             return result;
         }
 
         // Need to seek to a different position
         tracing::debug!("ensure_rows_loaded: seeking via load_window");
         let result = self.load_window(from, up_to);
-        self.evict_if_needed(from);
+        self.cache.evict_to_limit(MAX_CACHE_ROWS, from);
         result
     }
 }
@@ -658,6 +638,37 @@ mod tests {
     }
 
     #[test]
+    fn test_forward_read_after_backward_prepend() {
+        let records: Vec<Vec<(&str, Value)>> = (0..25_000)
+            .map(|i| {
+                vec![
+                    ("name", Value::String(format!("Name{}", i))),
+                    ("age", Value::Int(i)),
+                    ("city", Value::String(format!("City{}", i))),
+                ]
+            })
+            .collect();
+        let file = create_test_avro_blocks(SIMPLE_SCHEMA, records, 100);
+        let mut source = AvroDataSource::new(file.path()).unwrap();
+
+        // Jump deep into the file; the read-ahead caches ~[12_000, 22_000)
+        source.ensure_rows_loaded(12_000, 12_050);
+        assert_eq!(source.get_row(12_000).unwrap()[0], "Name12000");
+        assert!(!source.is_eof());
+
+        // Step just above the cache start: the gap is prepended and the
+        // reader is left at the old cache start, not the cache end
+        source.ensure_rows_loaded(11_950, 12_000);
+        assert_eq!(source.get_row(11_950).unwrap()[0], "Name11950");
+
+        // Growing the window forward now must continue with the rows after
+        // the cache end — not re-read from the reader's physical position
+        source.ensure_rows_loaded(11_950, 22_050);
+        assert_eq!(source.get_row(22_000).unwrap()[0], "Name22000");
+        assert_eq!(source.get_row(22_049).unwrap()[0], "Name22049");
+    }
+
+    #[test]
     fn test_get_row_out_of_bounds() {
         let file = create_test_avro(
             SIMPLE_SCHEMA,
@@ -773,6 +784,6 @@ mod tests {
         assert_eq!(row[0], "true");
         assert_eq!(row[1], "9999999999");
         assert_eq!(row[2], "0.1234567890123456");
-        assert_eq!(row[3], "<4 bytes>");
+        assert_eq!(row[3], "01020304");
     }
 }

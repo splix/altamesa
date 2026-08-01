@@ -79,8 +79,10 @@ dependencies = [
  "iced",
  "parquet",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
 ]
 
 [[package]]

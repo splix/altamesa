@@ -12,19 +12,47 @@ const HEADER_HEIGHT: f32 = 28.0;
 const VISIBLE_BUFFER: usize = 5; // Extra rows to render above/below viewport
 const RESIZE_HANDLE_WIDTH: f32 = 8.0; // Width of the resize hit area
 
+/// Iced layout runs on f32, which keeps sub-pixel precision only up to
+/// 2^23 (~8.4M px, ~350k rows); beyond that scroll offsets would quantize
+/// and wheel steps stop registering. Larger tables therefore compress the
+/// scroll strip to this height and map scrollbar position to rows
+/// proportionally, computed in f64 which stays exact for any realistic
+/// row count.
+const MAX_VIRTUAL_HEIGHT: f64 = 8_388_608.0;
+
+/// Real content pixels per virtual scroll pixel (1.0 for small tables).
+fn compression_ratio(total_rows: usize) -> f64 {
+    let content_height = total_rows as f64 * ROW_HEIGHT as f64;
+    (content_height / MAX_VIRTUAL_HEIGHT).max(1.0)
+}
+
+/// Height of the virtual scroll strip for the whole table.
+fn virtual_height(total_rows: usize) -> f32 {
+    (total_rows as f64 * ROW_HEIGHT as f64 / compression_ratio(total_rows)) as f32
+}
+
+/// Virtual y position of a row's top edge.
+fn row_to_virtual_y(row: usize, total_rows: usize) -> f32 {
+    (row as f64 * ROW_HEIGHT as f64 / compression_ratio(total_rows)) as f32
+}
+
+fn virtual_y_to_row(y: f64, total_rows: usize) -> usize {
+    (y * compression_ratio(total_rows) / ROW_HEIGHT as f64).floor() as usize
+}
+
 /// Calculates the number of visible rows based on viewport height
 pub fn visible_row_count(viewport_height: f32) -> usize {
     ((viewport_height - HEADER_HEIGHT) / ROW_HEIGHT).ceil() as usize + VISIBLE_BUFFER
 }
 
 /// Creates the virtual table view
-pub fn view<'a>(
-    data: &'a dyn TableData,
+pub fn view(
+    data: &dyn TableData,
     scroll_offset: usize,
     viewport_height: f32,
     resize_state: Option<&ColumnResizeState>,
     total_rows: usize,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let headers = data.headers();
     let column_widths = data.columns().widths();
 
@@ -33,7 +61,7 @@ pub fn view<'a>(
 
     // Calculate total content height for virtual scrolling (data rows only)
     let data_area_height = viewport_height - HEADER_HEIGHT - 20.0; // subtract header and padding
-    let total_content_height = total_rows as f32 * ROW_HEIGHT;
+    let total_content_height = virtual_height(total_rows);
 
     // Build header row with resize handles
     let header_row = build_header_row(headers, column_widths, resize_state);
@@ -47,7 +75,7 @@ pub fn view<'a>(
     let data_rows = build_data_rows(data, start_row, end_row, column_widths);
 
     // Add top padding to position rows correctly based on scroll offset
-    let top_padding = scroll_offset as f32 * ROW_HEIGHT;
+    let top_padding = row_to_virtual_y(scroll_offset, total_rows);
 
     // Create a spacer for the content above visible rows
     let top_spacer = container(text(""))
@@ -55,14 +83,14 @@ pub fn view<'a>(
         .width(Length::Fixed(table_width));
 
     // Create a spacer for the content below visible rows
-    let bottom_rows = total_rows.saturating_sub(end_row);
-    let bottom_padding = bottom_rows as f32 * ROW_HEIGHT;
+    let rendered_height = end_row.min(total_rows).saturating_sub(start_row) as f32 * ROW_HEIGHT;
+    let bottom_padding = (total_content_height - top_padding - rendered_height).max(0.0);
     let bottom_spacer = container(text(""))
         .height(Length::Fixed(bottom_padding))
         .width(Length::Fixed(table_width));
 
     // Data rows with spacers for virtual scrolling (vertical only)
-    let data_content: Element<'a, Message> = column![top_spacer, data_rows, bottom_spacer]
+    let data_content: Element<'static, Message> = column![top_spacer, data_rows, bottom_spacer]
         .spacing(0)
         .width(Length::Fixed(table_width))
         .height(Length::Fixed(total_content_height))
@@ -76,7 +104,7 @@ pub fn view<'a>(
         .height(Length::Fixed(data_area_height.max(100.0)));
 
     // Combine header and vertically scrollable data
-    let table_column: Element<'a, Message> = column![header_row, vertical_scroll]
+    let table_column: Element<'static, Message> = column![header_row, vertical_scroll]
         .spacing(0)
         .width(Length::Fixed(table_width))
         .into();
@@ -96,19 +124,19 @@ pub fn view<'a>(
 }
 
 /// Converts a scroll viewport to a row offset
-pub fn viewport_to_row_offset(viewport: &Viewport) -> usize {
-    let y_offset = viewport.absolute_offset().y;
-    (y_offset / ROW_HEIGHT).floor() as usize
+pub fn viewport_to_row_offset(viewport: &Viewport, total_rows: usize) -> usize {
+    let y_offset = viewport.absolute_offset().y.max(0.0) as f64;
+    virtual_y_to_row(y_offset, total_rows)
 }
 
-fn build_header_row<'a>(
+fn build_header_row(
     headers: &[String],
     column_widths: &[f32],
     resize_state: Option<&ColumnResizeState>,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let is_resizing = resize_state.is_some();
 
-    let cells: Vec<Element<'a, Message>> = headers
+    let cells: Vec<Element<'static, Message>> = headers
         .iter()
         .enumerate()
         .map(|(i, header)| {
@@ -120,12 +148,12 @@ fn build_header_row<'a>(
     Row::from_vec(cells).spacing(0).into()
 }
 
-fn build_header_cell<'a>(
+fn build_header_cell(
     index: usize,
     header_text: String,
     width: f32,
     is_resizing: bool,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     // Header text container (takes most of the width)
     let text_width = (width - RESIZE_HANDLE_WIDTH).max(20.0);
     let text_container = container(text(header_text).size(14).wrapping(Wrapping::None))
@@ -261,13 +289,13 @@ struct ResizeHandleState {
     dragging: bool,
 }
 
-fn build_data_rows<'a>(
-    data: &'a dyn TableData,
+fn build_data_rows(
+    data: &dyn TableData,
     start_row: usize,
     end_row: usize,
     column_widths: &[f32],
-) -> Element<'a, Message> {
-    let mut rows_vec: Vec<Element<'a, Message>> = Vec::new();
+) -> Element<'static, Message> {
+    let mut rows_vec: Vec<Element<'static, Message>> = Vec::new();
 
     for row_idx in start_row..end_row {
         if let Some(row_data) = data.get_row(row_idx) {
@@ -280,23 +308,25 @@ fn build_data_rows<'a>(
     Column::from_vec(rows_vec).spacing(0).into()
 }
 
-fn build_data_row<'a>(
-    row_data: &'a [String],
+fn build_data_row(
+    row_data: &[String],
     column_widths: &[f32],
     is_even: bool,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let bg_color = if is_even {
         Color::from_rgb(0.12, 0.12, 0.14)
     } else {
         Color::from_rgb(0.15, 0.15, 0.17)
     };
 
-    let cells: Vec<Element<'a, Message>> = row_data
+    // Cells own their text: the caller renders from a briefly-held lock on
+    // the data source, so the returned tree cannot borrow from it
+    let cells: Vec<Element<'static, Message>> = row_data
         .iter()
         .enumerate()
         .map(|(i, cell_value)| {
             let width = column_widths.get(i).copied().unwrap_or(100.0);
-            container(text(cell_value).size(13).wrapping(Wrapping::None))
+            container(text(cell_value.clone()).size(13).wrapping(Wrapping::None))
                 .width(Length::Fixed(width))
                 .height(Length::Fixed(ROW_HEIGHT))
                 .padding([2, 8])
@@ -318,11 +348,11 @@ fn build_data_row<'a>(
 }
 
 /// Builds a status bar showing current position
-pub fn status_bar<'a>(
+pub fn status_bar(
     scroll_offset: usize,
     visible_count: usize,
     data: &dyn TableData,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let known_rows = data.known_row_count();
     let end_row = (scroll_offset + visible_count).min(known_rows);
 
@@ -350,4 +380,54 @@ pub fn status_bar<'a>(
         })
         .width(Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_small_table_maps_one_to_one() {
+        // Below the compression threshold the math must match plain
+        // row-times-height pixels exactly
+        assert_eq!(compression_ratio(1_000), 1.0);
+        assert_eq!(virtual_height(1_000), 24_000.0);
+        assert_eq!(row_to_virtual_y(500, 1_000), 12_000.0);
+        assert_eq!(virtual_y_to_row(12_000.0, 1_000), 500);
+    }
+
+    #[test]
+    fn test_large_table_compresses() {
+        let total = 100_000_000;
+        assert!(compression_ratio(total) > 1.0);
+        assert!(virtual_height(total) <= MAX_VIRTUAL_HEIGHT as f32);
+    }
+
+    #[test]
+    fn test_large_table_round_trip() {
+        let total = 100_000_000;
+        // One virtual pixel covers this many rows; mapping cannot be more
+        // precise than that
+        let rows_per_pixel = (compression_ratio(total) / ROW_HEIGHT as f64).ceil() as usize;
+
+        for row in [0usize, 1_000, 16_777_216, 50_000_000, total - 1] {
+            let y = row_to_virtual_y(row, total);
+            let back = virtual_y_to_row(y as f64, total);
+            assert!(
+                back.abs_diff(row) <= rows_per_pixel,
+                "row {} mapped to {} (allowed error {})",
+                row,
+                back,
+                rows_per_pixel
+            );
+        }
+    }
+
+    #[test]
+    fn test_scroll_to_bottom_reaches_last_rows() {
+        let total = 100_000_000;
+        let bottom = virtual_height(total) as f64;
+        let row = virtual_y_to_row(bottom, total);
+        assert!(row >= total - 1);
+    }
 }

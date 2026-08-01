@@ -4,18 +4,20 @@ mod csv_source;
 mod data_source;
 mod data_view;
 mod parquet_source;
+mod row_cache;
 mod virtual_table;
 
 use avro_source::AvroDataSource;
 use csv_source::CsvDataSource;
 use data_view::TableData;
-use parquet_source::ParquetDataSource;
 use iced::keyboard::{self, Key};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{center, column, container, text};
 use iced::{window, Element, Fill, Size, Subscription, Task, Theme};
+use parquet_source::ParquetDataSource;
 use std::env;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 fn main() -> iced::Result {
     tracing_subscriber::fmt()
@@ -40,6 +42,25 @@ pub struct ColumnResizeState {
     pub start_width: f32,
 }
 
+/// A row-loading job for the worker thread.
+#[derive(Debug, Clone, Copy)]
+pub enum LoadRequest {
+    /// Make rows `[from..up_to)` available for rendering.
+    Rows { from: usize, up_to: usize },
+    /// Discover the total row count (sources like CSV and Avro only learn
+    /// it by reading) and load the last screenful.
+    ScanToEnd { visible_count: usize },
+}
+
+/// What the worker learned while loading; refreshes the UI-side snapshot
+/// of the source's counters.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadOutcome {
+    request: LoadRequest,
+    total_rows: usize,
+    is_eof: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     /// Scrollable viewport changed (for both horizontal and vertical scrolling)
@@ -57,17 +78,27 @@ pub enum Message {
     ColumnResizeMove(f32),
     /// Finished resizing column
     ColumnResizeEnd,
+    /// A background load finished.
+    Loaded(LoadOutcome),
     NoOp,
 }
 
 struct App {
     file_name: String,
-    data_source: Option<Box<dyn TableData>>,
+    /// Shared with the load worker. The UI thread only ever try-locks it,
+    /// so a slow load (e.g. from a remote file) can never freeze rendering.
+    data_source: Option<Arc<Mutex<Box<dyn TableData>>>>,
     scroll_offset: usize,
     viewport_height: f32,
     viewport_width: f32,
     error: Option<String>,
     column_resize: Option<ColumnResizeState>,
+    /// Snapshot of the source's counters so scroll math never needs the lock.
+    total_rows: usize,
+    is_eof: bool,
+    /// One load runs at a time; the latest superseded request waits here.
+    loading: bool,
+    pending_load: Option<LoadRequest>,
 }
 
 impl App {
@@ -76,15 +107,10 @@ impl App {
 
         if args.len() < 2 {
             return (
-                Self {
-                    file_name: String::new(),
-                    data_source: None,
-                    scroll_offset: 0,
-                    viewport_height: 600.0,
-                    viewport_width: 800.0,
-                    error: Some("Usage: mesalta <file.csv|file.avro|file.parquet>".to_string()),
-                    column_resize: None,
-                },
+                Self::empty(
+                    String::new(),
+                    Some("Usage: mesalta <file.csv|file.avro|file.parquet>".to_string()),
+                ),
                 Task::none(),
             );
         }
@@ -110,30 +136,33 @@ impl App {
         };
 
         match result {
-            Ok(data_source) => (
-                Self {
-                    file_name,
-                    data_source: Some(data_source),
-                    scroll_offset: 0,
-                    viewport_height: 600.0,
-                    viewport_width: 800.0,
-                    error: None,
-                    column_resize: None,
-                },
-                Task::none(),
-            ),
+            Ok(data_source) => {
+                let mut app = Self::empty(file_name, None);
+                app.total_rows = data_source.known_row_count();
+                app.is_eof = data_source.is_eof();
+                app.data_source = Some(Arc::new(Mutex::new(data_source)));
+                (app, Task::none())
+            }
             Err(e) => (
-                Self {
-                    file_name,
-                    data_source: None,
-                    scroll_offset: 0,
-                    viewport_height: 600.0,
-                    viewport_width: 800.0,
-                    error: Some(format!("Failed to load file: {}", e)),
-                    column_resize: None,
-                },
+                Self::empty(file_name, Some(format!("Failed to load file: {}", e))),
                 Task::none(),
             ),
+        }
+    }
+
+    fn empty(file_name: String, error: Option<String>) -> Self {
+        Self {
+            file_name,
+            data_source: None,
+            scroll_offset: 0,
+            viewport_height: 600.0,
+            viewport_width: 800.0,
+            error,
+            column_resize: None,
+            total_rows: 0,
+            is_eof: false,
+            loading: false,
+            pending_load: None,
         }
     }
 
@@ -150,98 +179,121 @@ impl App {
 
         match message {
             Message::ScrollTo(viewport) => {
-                let new_offset = virtual_table::viewport_to_row_offset(&viewport);
-                if let Some(data_source) = &mut self.data_source {
-                    data_source.ensure_rows_loaded(new_offset, new_offset + visible_count + 10);
-                }
+                let new_offset = virtual_table::viewport_to_row_offset(&viewport, self.total_rows);
                 self.scroll_offset = new_offset;
+                self.request_load(LoadRequest::Rows {
+                    from: new_offset,
+                    up_to: new_offset + visible_count + 10,
+                })
             }
             Message::WindowResized(size) => {
                 self.viewport_height = size.height;
                 self.viewport_width = size.width;
-                if let Some(data_source) = &mut self.data_source {
-                    // Account for container padding (10px on each side)
-                    let table_width = (size.width - 20.0).max(0.0);
-                    data_source.columns_mut().resize(table_width);
-                }
-            }
-            Message::ArrowUp => {
-                self.scroll_by(-1, visible_count);
-            }
-            Message::ArrowDown => {
-                self.scroll_by(1, visible_count);
-            }
-            Message::PageUp => {
-                self.scroll_by(-(visible_count as i32), visible_count);
-            }
-            Message::PageDown => {
-                self.scroll_by(visible_count as i32, visible_count);
-            }
-            Message::Home => {
-                if let Some(data_source) = &mut self.data_source {
-                    data_source.ensure_rows_loaded(0, visible_count + 10);
-                }
-                self.scroll_offset = 0;
-            }
-            Message::End => {
-                if let Some(data_source) = &mut self.data_source {
-                    // Scan forward to discover all blocks and find the total row count
-                    while !data_source.is_eof() {
-                        let known = data_source.known_row_count();
-                        data_source.ensure_rows_loaded(known, known + 10000);
+                if let Some(data) = &self.data_source {
+                    // Skip when the worker holds the lock; resize events
+                    // repeat, so the next one applies the new width
+                    if let Ok(mut source) = data.try_lock() {
+                        // Account for container padding (10px on each side)
+                        let table_width = (size.width - 20.0).max(0.0);
+                        source.columns_mut().resize(table_width);
                     }
-                    let total = data_source.known_row_count();
-                    let max_offset = total.saturating_sub(visible_count / 2);
-                    // Sources that know the total upfront (Parquet) skip the
-                    // scan above, so the tail may not be cached yet. Clamp to
-                    // the total: requesting past it would fail the sources'
-                    // already-cached check and force a reload on every press
-                    data_source.ensure_rows_loaded(max_offset, total.min(max_offset + visible_count + 10));
-                    self.scroll_offset = max_offset;
                 }
+                Task::none()
             }
+            Message::ArrowUp => self.scroll_by(-1, visible_count),
+            Message::ArrowDown => self.scroll_by(1, visible_count),
+            Message::PageUp => self.scroll_by(-(visible_count as i32), visible_count),
+            Message::PageDown => self.scroll_by(visible_count as i32, visible_count),
+            Message::Home => {
+                self.scroll_offset = 0;
+                self.request_load(LoadRequest::Rows {
+                    from: 0,
+                    up_to: visible_count + 10,
+                })
+            }
+            Message::End => self.request_load(LoadRequest::ScanToEnd { visible_count }),
             Message::ColumnResizeStart(column, x) => {
-                if let Some(data_source) = &self.data_source {
-                    let current_width = data_source.columns().widths().get(column).copied().unwrap_or(100.0);
-                    self.column_resize = Some(ColumnResizeState {
-                        column,
-                        start_x: x,
-                        start_width: current_width,
-                    });
+                if let Some(data) = &self.data_source {
+                    if let Ok(source) = data.try_lock() {
+                        let current_width =
+                            source.columns().widths().get(column).copied().unwrap_or(100.0);
+                        self.column_resize = Some(ColumnResizeState {
+                            column,
+                            start_x: x,
+                            start_width: current_width,
+                        });
+                    }
                 }
+                Task::none()
             }
             Message::ColumnResizeMove(x) => {
                 if let Some(resize_state) = &self.column_resize {
                     let delta = x - resize_state.start_x;
                     let new_width = resize_state.start_width + delta;
-                    if let Some(data_source) = &mut self.data_source {
-                        data_source.columns_mut().set_width(resize_state.column, new_width);
+                    if let Some(data) = &self.data_source {
+                        if let Ok(mut source) = data.try_lock() {
+                            source.columns_mut().set_width(resize_state.column, new_width);
+                        }
                     }
                 }
+                Task::none()
             }
             Message::ColumnResizeEnd => {
                 self.column_resize = None;
+                Task::none()
             }
-            Message::NoOp => {}
+            Message::Loaded(outcome) => {
+                self.loading = false;
+                self.total_rows = outcome.total_rows;
+                self.is_eof = outcome.is_eof;
+                if let LoadRequest::ScanToEnd { visible_count } = outcome.request {
+                    self.scroll_offset = outcome.total_rows.saturating_sub(visible_count / 2);
+                }
+                match self.pending_load.take() {
+                    Some(request) => self.request_load(request),
+                    None => Task::none(),
+                }
+            }
+            Message::NoOp => Task::none(),
         }
-
-        Task::none()
     }
 
-    fn scroll_by(&mut self, delta_rows: i32, visible_count: usize) {
+    /// Run one load at a time on a blocking worker so decoding never blocks
+    /// the UI thread; a newer request supersedes any waiting one.
+    fn request_load(&mut self, request: LoadRequest) -> Task<Message> {
+        let Some(data) = &self.data_source else {
+            return Task::none();
+        };
+        if self.loading {
+            self.pending_load = Some(request);
+            return Task::none();
+        }
+        self.loading = true;
+        let data = Arc::clone(data);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || run_load(&data, request))
+                    .await
+                    .expect("load worker panicked")
+            },
+            Message::Loaded,
+        )
+    }
+
+    fn scroll_by(&mut self, delta_rows: i32, visible_count: usize) -> Task<Message> {
         let new_offset = (self.scroll_offset as i32 + delta_rows).max(0) as usize;
 
-        if let Some(data_source) = &mut self.data_source {
-            data_source.ensure_rows_loaded(new_offset, new_offset + visible_count + 10);
+        let max_offset = if self.is_eof {
+            self.total_rows.saturating_sub(visible_count / 2)
+        } else {
+            self.total_rows
+        };
+        self.scroll_offset = new_offset.min(max_offset);
 
-            let max_offset = if data_source.is_eof() {
-                data_source.known_row_count().saturating_sub(visible_count / 2)
-            } else {
-                data_source.known_row_count()
-            };
-
-            self.scroll_offset = new_offset.min(max_offset);
-        }
+        self.request_load(LoadRequest::Rows {
+            from: self.scroll_offset,
+            up_to: self.scroll_offset + visible_count + 10,
+        })
     }
 
     fn theme(&self) -> Theme {
@@ -280,20 +332,26 @@ impl App {
             .into();
         }
 
-        let Some(data_source) = &self.data_source else {
+        let Some(data) = &self.data_source else {
             return center(text("No data loaded")).into();
         };
 
-        if data_source.known_row_count() == 0 {
+        // The worker is decoding right now; show a placeholder frame
+        // rather than blocking the UI thread on the lock
+        let Ok(source) = data.try_lock() else {
+            return center(text("Loading rows…")).into();
+        };
+
+        if source.known_row_count() == 0 {
             return center(text("No data in file")).into();
         }
 
         let visible_count = virtual_table::visible_row_count(self.viewport_height);
-        let total_rows = data_source.known_row_count();
+        let total_rows = source.known_row_count();
 
         // Build the table view
         let table_view = virtual_table::view(
-            data_source.as_ref(),
+            &**source,
             self.scroll_offset,
             self.viewport_height,
             self.column_resize.as_ref(),
@@ -301,12 +359,48 @@ impl App {
         );
 
         // Build status bar
-        let status_bar = virtual_table::status_bar(self.scroll_offset, visible_count, data_source.as_ref());
+        let status_bar = virtual_table::status_bar(self.scroll_offset, visible_count, &**source);
 
         // Combine table and status bar
         container(column![table_view, status_bar].spacing(0))
             .width(Fill)
             .height(Fill)
             .into()
+    }
+}
+
+/// Executes a load request while holding the data source lock.
+/// Runs on a blocking worker thread, never on the UI thread.
+fn run_load(data: &Mutex<Box<dyn TableData>>, request: LoadRequest) -> LoadOutcome {
+    let mut source = data.lock().expect("data source lock poisoned");
+
+    match request {
+        LoadRequest::Rows { from, up_to } => {
+            source.ensure_rows_loaded(from, up_to);
+        }
+        LoadRequest::ScanToEnd { visible_count } => {
+            // Scan forward to discover all blocks and find the total row count
+            loop {
+                if source.is_eof() {
+                    break;
+                }
+                let known = source.known_row_count();
+                let loaded = source.ensure_rows_loaded(known, known + 10_000);
+                // A wedged reader (e.g. persistent I/O errors) reports
+                // neither progress nor EOF; don't spin on it forever
+                if !loaded && source.known_row_count() == known {
+                    break;
+                }
+            }
+            let total = source.known_row_count();
+            let max_offset = total.saturating_sub(visible_count / 2);
+            source.ensure_rows_loaded(max_offset, max_offset + visible_count + 10);
+        }
+    }
+
+    LoadOutcome {
+        request,
+        total_rows: source.known_row_count(),
+        is_eof: source.is_eof(),
     }
 }
