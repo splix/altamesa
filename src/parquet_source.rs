@@ -1,7 +1,6 @@
 use crate::cell::{CellBytes, CellValue, Row};
-use crate::columns::{Columns, SAMPLE_ROWS};
+use crate::columns::SAMPLE_ROWS;
 use crate::data_source::DataSource;
-use crate::data_view::DataView;
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, RecordBatch, UInt64Array,
@@ -36,7 +35,6 @@ pub struct ParquetDataSource {
     /// Footer metadata loaded once, so per-window readers skip re-parsing it.
     metadata: ArrowReaderMetadata,
     headers: Vec<String>,
-    columns: Columns,
     /// Row counts per row group, in file order — the seek index mapping
     /// global row offsets to row groups.
     row_group_sizes: Vec<usize>,
@@ -79,7 +77,6 @@ impl ParquetDataSource {
             file,
             metadata,
             headers,
-            columns: Columns::new(Vec::new()),
             row_group_sizes,
             total_rows,
             cache: RowCache::new(),
@@ -87,8 +84,6 @@ impl ParquetDataSource {
         };
 
         source.load_window(0, SAMPLE_ROWS)?;
-        let columns = Columns::estimate(&source.headers, source.cache.rows());
-        source.columns = columns;
 
         tracing::debug!(
             total_rows = source.total_rows,
@@ -477,20 +472,9 @@ impl DataSource for ParquetDataSource {
     }
 }
 
-impl DataView for ParquetDataSource {
-    fn columns(&self) -> &Columns {
-        &self.columns
-    }
-
-    fn columns_mut(&mut self) -> &mut Columns {
-        &mut self.columns
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::columns::MIN_COLUMN_WIDTH;
     use arrow::array::{
         BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Float64Array, Int32Array,
         Int64Array, StringArray, TimestampMillisecondArray,
@@ -870,13 +854,4 @@ mod tests {
         assert!(!source.ensure_rows_loaded(0, 10));
     }
 
-    #[test]
-    fn test_column_widths_minimum() {
-        let file = write_parquet(&people_batch(2), 1000);
-        let source = ParquetDataSource::new(file.path()).unwrap();
-
-        for width in source.columns().widths() {
-            assert!(*width >= MIN_COLUMN_WIDTH);
-        }
-    }
 }

@@ -1,7 +1,6 @@
 use crate::cell::{CellValue, Row};
-use crate::columns::{Columns, SAMPLE_ROWS};
+use crate::columns::SAMPLE_ROWS;
 use crate::data_source::DataSource;
-use crate::data_view::DataView;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -10,7 +9,6 @@ const LOAD_BATCH_SIZE: usize = 1000;
 
 pub struct CsvDataSource {
     headers: Vec<String>,
-    columns: Columns,
     rows: Vec<Row>,
     reader: Option<csv::Reader<BufReader<File>>>,
     eof_reached: bool,
@@ -47,7 +45,6 @@ impl CsvDataSource {
         }
 
         Ok(Self {
-            columns: Columns::estimate(&headers, &rows),
             headers,
             rows,
             reader: if eof_reached { None } else { Some(reader) },
@@ -108,20 +105,9 @@ impl DataSource for CsvDataSource {
     }
 }
 
-impl DataView for CsvDataSource {
-    fn columns(&self) -> &Columns {
-        &self.columns
-    }
-
-    fn columns_mut(&mut self) -> &mut Columns {
-        &mut self.columns
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::columns::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH};
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -207,38 +193,6 @@ mod tests {
     }
 
     #[test]
-    fn test_column_widths_minimum() {
-        let csv = create_test_csv("a,b\n1,2\n");
-        let source = CsvDataSource::new(csv.path()).unwrap();
-
-        // Short columns should use minimum width
-        for width in source.columns().widths() {
-            assert!(*width >= MIN_COLUMN_WIDTH);
-        }
-    }
-
-    #[test]
-    fn test_column_widths_based_on_content() {
-        let long_value = "a".repeat(50);
-        let csv = create_test_csv(&format!("short,long\nx,{}\n", long_value));
-        let source = CsvDataSource::new(csv.path()).unwrap();
-
-        let widths = source.columns().widths();
-        // Second column should be wider due to long content
-        assert!(widths[1] > widths[0]);
-    }
-
-    #[test]
-    fn test_column_widths_maximum() {
-        let very_long = "x".repeat(200);
-        let csv = create_test_csv(&format!("col\n{}\n", very_long));
-        let source = CsvDataSource::new(csv.path()).unwrap();
-
-        // Should be capped at maximum
-        assert!(source.columns().widths()[0] <= MAX_COLUMN_WIDTH);
-    }
-
-    #[test]
     fn test_empty_csv_only_headers() {
         let csv = create_test_csv("a,b,c\n");
         let source = CsvDataSource::new(csv.path()).unwrap();
@@ -267,23 +221,4 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_columns_integration() {
-        // Test that CsvDataSource properly integrates with Columns
-        let csv = create_test_csv("short,much_longer_header\nx,y\n");
-        let mut source = CsvDataSource::new(csv.path()).unwrap();
-
-        let original_widths = source.columns().widths().to_vec();
-        assert_eq!(original_widths.len(), 2);
-
-        // Resize through the DataView interface
-        source.columns_mut().resize(600.0);
-
-        let new_widths = source.columns().widths();
-        assert_eq!(new_widths.len(), 2);
-
-        // Total should approximately match available width
-        let total: f32 = new_widths.iter().sum();
-        assert!((total - 600.0).abs() < 1.0);
-    }
 }

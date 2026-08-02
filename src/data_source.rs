@@ -21,3 +21,9 @@ pub trait DataSource {
     /// Returns true if new rows were loaded.
     fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool;
 }
+
+/// A data source as consumed by the UI.
+/// `Send` because loading runs on a worker thread while the UI renders.
+pub trait TableData: DataSource + Send {}
+
+impl<T: DataSource + Send> TableData for T {}

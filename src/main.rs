@@ -3,14 +3,15 @@ mod cell;
 mod columns;
 mod csv_source;
 mod data_source;
-mod data_view;
 mod parquet_source;
 mod row_cache;
 mod virtual_table;
 
 use avro_source::AvroDataSource;
+use cell::Row;
+use columns::{Columns, SAMPLE_ROWS};
 use csv_source::CsvDataSource;
-use data_view::TableData;
+use data_source::TableData;
 use iced::keyboard::{self, Key};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{center, column, container, text};
@@ -89,6 +90,13 @@ struct App {
     /// Shared with the load worker. The UI thread only ever try-locks it,
     /// so a slow load (e.g. from a remote file) can never freeze rendering.
     data_source: Option<Arc<Mutex<Box<dyn TableData>>>>,
+    /// Snapshot taken at open; headers never change afterwards, so the
+    /// view renders them without touching the data-source lock.
+    headers: Vec<String>,
+    /// Column layout is view state and lives here, not in the source:
+    /// resize gestures and rendering must work while the worker owns
+    /// the source for seconds.
+    columns: Columns,
     scroll_offset: usize,
     viewport_height: f32,
     viewport_width: f32,
@@ -139,6 +147,13 @@ impl App {
         match result {
             Ok(data_source) => {
                 let mut app = Self::empty(file_name, None);
+                app.headers = data_source.headers().to_vec();
+                // Every source preloads a sample at open; it doubles as the
+                // content to estimate column widths from
+                let sample: Vec<Row> = (0..SAMPLE_ROWS)
+                    .map_while(|i| data_source.get_row(i).cloned())
+                    .collect();
+                app.columns = Columns::estimate(&app.headers, &sample);
                 app.total_rows = data_source.known_row_count();
                 app.is_eof = data_source.is_eof();
                 app.data_source = Some(Arc::new(Mutex::new(data_source)));
@@ -155,6 +170,8 @@ impl App {
         Self {
             file_name,
             data_source: None,
+            headers: Vec::new(),
+            columns: Columns::new(Vec::new()),
             scroll_offset: 0,
             viewport_height: 600.0,
             viewport_width: 800.0,
@@ -190,15 +207,8 @@ impl App {
             Message::WindowResized(size) => {
                 self.viewport_height = size.height;
                 self.viewport_width = size.width;
-                if let Some(data) = &self.data_source {
-                    // Skip when the worker holds the lock; resize events
-                    // repeat, so the next one applies the new width
-                    if let Ok(mut source) = data.try_lock() {
-                        // Account for container padding (10px on each side)
-                        let table_width = (size.width - 20.0).max(0.0);
-                        source.columns_mut().resize(table_width);
-                    }
-                }
+                // Account for container padding (10px on each side)
+                self.columns.resize((size.width - 20.0).max(0.0));
                 Task::none()
             }
             Message::ArrowUp => self.scroll_by(-1, visible_count),
@@ -214,28 +224,19 @@ impl App {
             }
             Message::End => self.request_load(LoadRequest::ScanToEnd { visible_count }),
             Message::ColumnResizeStart(column, x) => {
-                if let Some(data) = &self.data_source {
-                    if let Ok(source) = data.try_lock() {
-                        let current_width =
-                            source.columns().widths().get(column).copied().unwrap_or(100.0);
-                        self.column_resize = Some(ColumnResizeState {
-                            column,
-                            start_x: x,
-                            start_width: current_width,
-                        });
-                    }
-                }
+                let current_width = self.columns.widths().get(column).copied().unwrap_or(100.0);
+                self.column_resize = Some(ColumnResizeState {
+                    column,
+                    start_x: x,
+                    start_width: current_width,
+                });
                 Task::none()
             }
             Message::ColumnResizeMove(x) => {
                 if let Some(resize_state) = &self.column_resize {
                     let delta = x - resize_state.start_x;
-                    let new_width = resize_state.start_width + delta;
-                    if let Some(data) = &self.data_source {
-                        if let Ok(mut source) = data.try_lock() {
-                            source.columns_mut().set_width(resize_state.column, new_width);
-                        }
-                    }
+                    self.columns
+                        .set_width(resize_state.column, resize_state.start_width + delta);
                 }
                 Task::none()
             }
@@ -337,30 +338,35 @@ impl App {
             return center(text("No data loaded")).into();
         };
 
-        // The worker is decoding right now; show a placeholder frame
-        // rather than blocking the UI thread on the lock
-        let Ok(source) = data.try_lock() else {
-            return center(text("Loading rows…")).into();
-        };
-
-        if source.known_row_count() == 0 {
+        if self.total_rows == 0 {
             return center(text("No data in file")).into();
         }
 
         let visible_count = virtual_table::visible_row_count(self.viewport_height);
-        let total_rows = source.known_row_count();
 
-        // Build the table view
+        // The worker may own the source for seconds while decoding, and
+        // rendering must not wait for it: rows it cannot serve appear as
+        // skeletons. Swapping the table for a placeholder instead would
+        // also destroy the scrollable's state and reset the scroll to 0.
+        let guard = data.try_lock().ok();
+        let rows = guard.as_deref().map(|source| source.as_ref());
+
         let table_view = virtual_table::view(
-            &**source,
+            &self.headers,
+            self.columns.widths(),
+            rows,
             self.scroll_offset,
             self.viewport_height,
             self.column_resize.as_ref(),
-            total_rows,
+            self.total_rows,
         );
 
-        // Build status bar
-        let status_bar = virtual_table::status_bar(self.scroll_offset, visible_count, &**source);
+        let status_bar = virtual_table::status_bar(
+            self.scroll_offset,
+            visible_count,
+            self.total_rows,
+            self.is_eof,
+        );
 
         // Combine table and status bar
         container(column![table_view, status_bar].spacing(0))

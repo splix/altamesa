@@ -20,6 +20,11 @@ pub enum CellValue {
     /// The source has no value here (null, or a missing field). Distinct
     /// from empty text or zero-length bytes, which are values.
     Empty,
+    /// The value exists but has not arrived yet, so views render a
+    /// skeleton placeholder instead of pretending the cell is empty.
+    /// Kept per cell, not per row: sources that store columns in separate
+    /// locations can deliver a row before all of its cells.
+    Pending,
     Text(String),
     Number(Number),
     Bytes(CellBytes),
@@ -79,7 +84,7 @@ impl From<&[u8]> for CellBytes {
 impl fmt::Display for CellValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => Ok(()),
+            Self::Empty | Self::Pending => Ok(()),
             Self::Text(text) => f.write_str(text),
             Self::Number(number) => number.fmt(f),
             Self::Bytes(bytes) => bytes.fmt(f),
@@ -190,6 +195,11 @@ mod tests {
     #[test]
     fn test_empty_displays_as_nothing() {
         assert_eq!(CellValue::Empty.to_string(), "");
+    }
+
+    #[test]
+    fn test_pending_displays_as_nothing() {
+        assert_eq!(CellValue::Pending.to_string(), "");
     }
 
     #[test]

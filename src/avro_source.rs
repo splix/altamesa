@@ -1,7 +1,6 @@
 use crate::cell::{CellBytes, CellValue, Row};
-use crate::columns::{Columns, SAMPLE_ROWS};
+use crate::columns::SAMPLE_ROWS;
 use crate::data_source::DataSource;
-use crate::data_view::DataView;
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use apache_avro::types::Value;
 use apache_avro::{BlockPosition, Reader};
@@ -17,7 +16,6 @@ pub struct AvroDataSource {
     /// Reader kept alive for forward reads and block-level seeking.
     reader: Reader<'static, BufReader<File>>,
     headers: Vec<String>,
-    columns: Columns,
     /// Block positions accumulated during reads, enabling seeking to any visited block.
     block_index: Vec<BlockPosition>,
     /// Cached sum of all block message_counts — updated whenever block_index grows.
@@ -64,13 +62,11 @@ impl AvroDataSource {
             "AvroDataSource::new complete"
         );
 
-        let columns = Columns::estimate(&headers, &rows);
         let mut cache = RowCache::new();
         cache.replace(0, rows);
 
         Ok(Self {
             reader,
-            columns,
             headers,
             block_index,
             total_indexed_rows,
@@ -430,20 +426,9 @@ impl DataSource for AvroDataSource {
     }
 }
 
-impl DataView for AvroDataSource {
-    fn columns(&self) -> &Columns {
-        &self.columns
-    }
-
-    fn columns_mut(&mut self) -> &mut Columns {
-        &mut self.columns
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::columns::MIN_COLUMN_WIDTH;
     use apache_avro::types::Record;
     use apache_avro::{Schema, Writer};
     use std::io::Write;
@@ -683,23 +668,6 @@ mod tests {
         assert!(source.get_row(0).is_some());
         assert!(source.get_row(1).is_none());
         assert!(source.get_row(100).is_none());
-    }
-
-    #[test]
-    fn test_column_widths_minimum() {
-        let file = create_test_avro(
-            SIMPLE_SCHEMA,
-            vec![vec![
-                ("name", Value::String("A".to_string())),
-                ("age", Value::Int(1)),
-                ("city", Value::String("B".to_string())),
-            ]],
-        );
-        let source = AvroDataSource::new(file.path()).unwrap();
-
-        for width in source.columns().widths() {
-            assert!(*width >= MIN_COLUMN_WIDTH);
-        }
     }
 
     #[test]

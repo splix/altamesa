@@ -1,12 +1,12 @@
 use crate::cell::{CellBytes, CellValue};
-use crate::data_view::TableData;
+use crate::data_source::TableData;
 use crate::{ColumnResizeState, Message};
 use iced::mouse::Cursor;
 use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, scrollable, text, Action, Column, Row};
-use iced::alignment::Horizontal;
+use iced::alignment::{Horizontal, Vertical};
 use iced::{Background, Border, Color, Element, Event, Fill, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 
 pub const ROW_HEIGHT: f32 = 24.0;
@@ -47,17 +47,18 @@ pub fn visible_row_count(viewport_height: f32) -> usize {
     ((viewport_height - HEADER_HEIGHT) / ROW_HEIGHT).ceil() as usize + VISIBLE_BUFFER
 }
 
-/// Creates the virtual table view
+/// Creates the virtual table view.
+/// `rows` is None while the load worker owns the data source; every visible
+/// cell then renders as a skeleton.
 pub fn view(
-    data: &dyn TableData,
+    headers: &[String],
+    column_widths: &[f32],
+    rows: Option<&dyn TableData>,
     scroll_offset: usize,
     viewport_height: f32,
     resize_state: Option<&ColumnResizeState>,
     total_rows: usize,
 ) -> Element<'static, Message> {
-    let headers = data.headers();
-    let column_widths = data.columns().widths();
-
     // Calculate total table width
     let table_width: f32 = column_widths.iter().sum();
 
@@ -70,11 +71,11 @@ pub fn view(
 
     // Calculate visible range
     let visible_count = visible_row_count(viewport_height);
-    let start_row = scroll_offset;
-    let end_row = start_row + visible_count;
+    let start_row = scroll_offset.min(total_rows);
+    let end_row = (start_row + visible_count).min(total_rows);
 
     // Build data rows
-    let data_rows = build_data_rows(data, start_row, end_row, column_widths);
+    let data_rows = build_data_rows(rows, start_row, end_row, column_widths);
 
     // Add top padding to position rows correctly based on scroll offset
     let top_padding = row_to_virtual_y(scroll_offset, total_rows);
@@ -85,7 +86,7 @@ pub fn view(
         .width(Length::Fixed(table_width));
 
     // Create a spacer for the content below visible rows
-    let rendered_height = end_row.min(total_rows).saturating_sub(start_row) as f32 * ROW_HEIGHT;
+    let rendered_height = end_row.saturating_sub(start_row) as f32 * ROW_HEIGHT;
     let bottom_padding = (total_content_height - top_padding - rendered_height).max(0.0);
     let bottom_spacer = container(text(""))
         .height(Length::Fixed(bottom_padding))
@@ -292,19 +293,24 @@ struct ResizeHandleState {
 }
 
 fn build_data_rows(
-    data: &dyn TableData,
+    rows: Option<&dyn TableData>,
     start_row: usize,
     end_row: usize,
     column_widths: &[f32],
 ) -> Element<'static, Message> {
     let mut rows_vec: Vec<Element<'static, Message>> = Vec::new();
 
+    // Rows the source cannot serve yet still render — as skeletons — so
+    // the scroll strip keeps its height and the scrollable its state
+    // while the worker loads
+    let pending_row: Vec<CellValue> = vec![CellValue::Pending; column_widths.len()];
+
     for row_idx in start_row..end_row {
-        if let Some(row_data) = data.get_row(row_idx) {
-            let is_even = row_idx % 2 == 0;
-            let row_element = build_data_row(row_data, column_widths, is_even);
-            rows_vec.push(row_element);
-        }
+        let row_data = rows
+            .and_then(|source| source.get_row(row_idx))
+            .map(|row| row.as_slice())
+            .unwrap_or(&pending_row);
+        rows_vec.push(build_data_row(row_data, column_widths, row_idx % 2 == 0));
     }
 
     Column::from_vec(rows_vec).spacing(0).into()
@@ -340,13 +346,17 @@ fn build_data_row(
                 CellValue::Number(_) => Horizontal::Right,
                 _ => Horizontal::Left,
             };
-            container(
-                text(cell_value.to_string())
+            let content: Element<'static, Message> = match cell_value {
+                CellValue::Pending => skeleton_bar(width),
+                _ => text(cell_value.to_string())
                     .font(font)
                     .size(13)
-                    .wrapping(Wrapping::None),
-            )
+                    .wrapping(Wrapping::None)
+                    .into(),
+            };
+            container(content)
                 .align_x(align)
+                .align_y(Vertical::Center)
                 .width(Length::Fixed(width))
                 .height(Length::Fixed(ROW_HEIGHT))
                 .padding([2, 8])
@@ -367,29 +377,38 @@ fn build_data_row(
     Row::from_vec(cells).spacing(0).into()
 }
 
+/// A soft placeholder bar shown while a cell's value is still loading, so
+/// the table keeps its shape instead of blanking or stalling.
+fn skeleton_bar(cell_width: f32) -> Element<'static, Message> {
+    // Fill most of the cell, but read as a placeholder — not as a value
+    let bar_width = ((cell_width - 16.0) * 0.6).max(16.0);
+    container(text(""))
+        .width(Length::Fixed(bar_width))
+        .height(Length::Fixed(10.0))
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.25, 0.25, 0.29))),
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
 /// Builds a status bar showing current position
 pub fn status_bar(
     scroll_offset: usize,
     visible_count: usize,
-    data: &dyn TableData,
+    total_rows: usize,
+    is_eof: bool,
 ) -> Element<'static, Message> {
-    let known_rows = data.known_row_count();
-    let end_row = (scroll_offset + visible_count).min(known_rows);
+    let end_row = (scroll_offset + visible_count).min(total_rows);
 
-    let status_text = if data.is_eof() {
-        format!(
-            "Rows {}-{} of {}",
-            scroll_offset + 1,
-            end_row,
-            known_rows
-        )
+    let status_text = if is_eof {
+        format!("Rows {}-{} of {}", scroll_offset + 1, end_row, total_rows)
     } else {
-        format!(
-            "Rows {}-{} of {}+",
-            scroll_offset + 1,
-            end_row,
-            known_rows
-        )
+        format!("Rows {}-{} of {}+", scroll_offset + 1, end_row, total_rows)
     };
 
     container(text(status_text).size(12))
