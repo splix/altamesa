@@ -16,11 +16,16 @@ use parquet::errors::ParquetError;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Rows decoded before the requested window. Without it, scrolling upward
 /// would fall just below the cache on every step and reload per row.
 const READ_BEHIND_ROWS: usize = 5_000;
+
+/// While the viewport stays on failed rows, wait this long between decode
+/// retries, so permanent corruption costs an occasional attempt instead of
+/// a full window re-decode on every scroll event.
+const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Data source for a local Parquet file.
 ///
@@ -43,8 +48,13 @@ pub struct ParquetDataSource {
     /// Rows currently served as `<decode error>` placeholders. They satisfy
     /// the cache like normal rows, but a request touching them decodes
     /// again, so a transient read error heals instead of being cached
-    /// until eviction.
+    /// until eviction. Kept within the cache window — see
+    /// [`Self::clamp_failed_to_cache`].
     failed_rows: Option<Range<usize>>,
+    /// When the last retry of the failed rows itself failed again. Gates
+    /// the next retry: leaving the failed region clears it, staying on it
+    /// retries only after [`FAILED_RETRY_COOLDOWN`].
+    last_failed_retry: Option<Instant>,
 }
 
 /// A decoded window plus the suffix (in global row indexes) that could not
@@ -81,6 +91,7 @@ impl ParquetDataSource {
             total_rows,
             cache: RowCache::new(),
             failed_rows: None,
+            last_failed_retry: None,
         };
 
         source.load_window(0, SAMPLE_ROWS)?;
@@ -179,6 +190,7 @@ impl ParquetDataSource {
         self.cache.append(decoded.rows);
         self.cache.evict_before(keep_from);
         self.failed_rows = merge_failed(self.failed_rows.take(), decoded.failed);
+        self.clamp_failed_to_cache();
         Ok(loaded)
     }
 
@@ -195,7 +207,20 @@ impl ParquetDataSource {
         self.cache.prepend(window_start, decoded.rows);
         self.cache.truncate_end(window_end);
         self.failed_rows = merge_failed(self.failed_rows.take(), decoded.failed);
+        self.clamp_failed_to_cache();
         Ok(loaded)
+    }
+
+    /// Placeholders can only be served from the cache: once evicted, any
+    /// later access misses the cache and decodes afresh, so failed rows
+    /// outside the window need no tracking — and keeping them would force
+    /// needless full reloads over healthy re-decoded data.
+    fn clamp_failed_to_cache(&mut self) {
+        self.failed_rows = self.failed_rows.take().and_then(|failed| {
+            let start = failed.start.max(self.cache.start());
+            let end = failed.end.min(self.cache.end());
+            (start < end).then_some(start..end)
+        });
     }
 
     /// Map a global row range to the row groups covering it, plus a selection
@@ -424,10 +449,21 @@ impl DataSource for ParquetDataSource {
         // Placeholder rows satisfy the cache like normal rows, but serving
         // them again would make one transient read error permanent — a
         // request touching them forces a fresh decode instead
-        let retry_failed = self
+        let touches_failed = self
             .failed_rows
             .as_ref()
             .is_some_and(|failed| from < failed.end && up_to_clamped > failed.start);
+        if !touches_failed {
+            // Out of the broken region: the next visit gets a fresh attempt
+            self.last_failed_retry = None;
+        }
+        // One attempt per visit, then one per cooldown while staying, so a
+        // permanently corrupt page costs an occasional re-decode instead of
+        // one on every scroll event
+        let retry_failed = touches_failed
+            && self
+                .last_failed_retry
+                .is_none_or(|last| last.elapsed() >= FAILED_RETRY_COOLDOWN);
         if !retry_failed && self.cache.covers(from, up_to_clamped) {
             return false;
         }
@@ -461,6 +497,12 @@ impl DataSource for ParquetDataSource {
         } else {
             self.load_window(window_start, window_end)
         };
+
+        if retry_failed {
+            // Still failing starts the cooldown; a healed decode leaves
+            // nothing to gate
+            self.last_failed_retry = self.failed_rows.as_ref().map(|_| Instant::now());
+        }
 
         match result {
             Ok(loaded) => loaded,
@@ -852,6 +894,113 @@ mod tests {
 
         // ...and once healed the range is served from cache again
         assert!(!source.ensure_rows_loaded(0, 10));
+    }
+
+    #[test]
+    fn test_permanent_corruption_retry_is_rate_limited() {
+        let file = write_parquet(&people_batch(10), 1000);
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        for byte in &mut bytes[4..40] {
+            *byte = 0;
+        }
+        let mut broken = NamedTempFile::new().unwrap();
+        broken.write_all(&bytes).unwrap();
+        broken.flush().unwrap();
+
+        let mut source = ParquetDataSource::new(broken.path()).unwrap();
+        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>".into());
+
+        // The first touching request retries once...
+        assert!(source.ensure_rows_loaded(0, 10));
+        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>".into());
+
+        // ...but staying on the broken region serves cached placeholders
+        // instead of re-decoding on every request
+        assert!(!source.ensure_rows_loaded(0, 10));
+        assert!(!source.ensure_rows_loaded(0, 10));
+    }
+
+    #[test]
+    fn test_transient_error_heals_after_cooldown() {
+        let file = write_parquet(&people_batch(10), 1000);
+        let good_bytes = std::fs::read(file.path()).unwrap();
+        let mut bad_bytes = good_bytes.clone();
+        for byte in &mut bad_bytes[4..40] {
+            *byte = 0;
+        }
+        let mut broken = NamedTempFile::new().unwrap();
+        broken.write_all(&bad_bytes).unwrap();
+        broken.flush().unwrap();
+
+        let mut source = ParquetDataSource::new(broken.path()).unwrap();
+
+        // A retry that fails again starts the cooldown
+        assert!(source.ensure_rows_loaded(0, 10));
+        assert!(!source.ensure_rows_loaded(0, 10));
+
+        // The file heals; once the cooldown passes the next request
+        // decodes again even though the viewport never left the region
+        let mut restored = broken.reopen().unwrap();
+        restored.write_all(&good_bytes).unwrap();
+        restored.flush().unwrap();
+        source.last_failed_retry = Some(Instant::now() - FAILED_RETRY_COOLDOWN);
+
+        assert!(source.ensure_rows_loaded(0, 10));
+        assert_eq!(source.get_row(0).unwrap()[0], "Name0".into());
+        assert!(!source.ensure_rows_loaded(0, 10));
+    }
+
+    #[test]
+    fn test_failed_rows_do_not_block_requests_elsewhere() {
+        // 4 row groups of 50; wreck only the first data page so groups
+        // past the sample window stay decodable
+        let file = write_parquet(&people_batch(200), 50);
+        let good_bytes = std::fs::read(file.path()).unwrap();
+        let mut bad_bytes = good_bytes.clone();
+        for byte in &mut bad_bytes[4..40] {
+            *byte = 0;
+        }
+        let mut broken = NamedTempFile::new().unwrap();
+        broken.write_all(&bad_bytes).unwrap();
+        broken.flush().unwrap();
+
+        let mut source = ParquetDataSource::new(broken.path()).unwrap();
+        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>".into());
+
+        // A request past the failed range extends the cache normally —
+        // no forced reload, and the healthy rows come through
+        assert!(source.ensure_rows_loaded(150, 160));
+        assert_eq!(source.get_row(150).unwrap()[0], "Name150".into());
+        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>".into());
+        assert!(!source.ensure_rows_loaded(150, 160));
+
+        // Back on the failed range after the error healed: one retry
+        // recovers the whole window
+        let mut restored = broken.reopen().unwrap();
+        restored.write_all(&good_bytes).unwrap();
+        restored.flush().unwrap();
+
+        assert!(source.ensure_rows_loaded(0, 10));
+        assert_eq!(source.get_row(0).unwrap()[0], "Name0".into());
+        assert_eq!(source.get_row(150).unwrap()[0], "Name150".into());
+        assert!(source.failed_rows.is_none());
+    }
+
+    #[test]
+    fn test_failed_rows_trimmed_to_cache_window() {
+        let file = write_parquet(&people_batch(200), 50);
+        let mut source = ParquetDataSource::new(file.path()).unwrap();
+        source.load_window(50, 150).unwrap();
+
+        // Only the part still inside the cache window needs tracking
+        source.failed_rows = Some(0..60);
+        source.clamp_failed_to_cache();
+        assert_eq!(source.failed_rows, Some(50..60));
+
+        // Fully evicted ranges drop out entirely
+        source.failed_rows = Some(0..40);
+        source.clamp_failed_to_cache();
+        assert_eq!(source.failed_rows, None);
     }
 
 }
