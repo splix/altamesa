@@ -6,6 +6,7 @@ use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, scrollable, text, Action, Column, Row};
+use iced::alignment::Horizontal;
 use iced::{Background, Border, Color, Element, Event, Fill, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 
 pub const ROW_HEIGHT: f32 = 24.0;
@@ -333,12 +334,19 @@ fn build_data_row(
                 CellValue::Bytes(CellBytes::Inline(_)) => Font::MONOSPACE,
                 _ => Font::default(),
             };
+            // Numbers are compared by magnitude across rows, so the ones
+            // place must line up
+            let align = match cell_value {
+                CellValue::Number(_) => Horizontal::Right,
+                _ => Horizontal::Left,
+            };
             container(
                 text(cell_value.to_string())
                     .font(font)
                     .size(13)
                     .wrapping(Wrapping::None),
             )
+                .align_x(align)
                 .width(Length::Fixed(width))
                 .height(Length::Fixed(ROW_HEIGHT))
                 .padding([2, 8])
