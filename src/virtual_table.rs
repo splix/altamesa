@@ -1,4 +1,4 @@
-use crate::cell::CellValue;
+use crate::cell::{CellBytes, CellValue};
 use crate::data_view::TableData;
 use crate::{ColumnResizeState, Message};
 use iced::mouse::Cursor;
@@ -6,7 +6,7 @@ use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, scrollable, text, Action, Column, Row};
-use iced::{Background, Border, Color, Element, Event, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Background, Border, Color, Element, Event, Fill, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 
 pub const ROW_HEIGHT: f32 = 24.0;
 const HEADER_HEIGHT: f32 = 28.0;
@@ -327,7 +327,18 @@ fn build_data_row(
         .enumerate()
         .map(|(i, cell_value)| {
             let width = column_widths.get(i).copied().unwrap_or(100.0);
-            container(text(cell_value.to_string()).size(13).wrapping(Wrapping::None))
+            // Hex is read digit-by-digit and compared across rows (hashes,
+            // UUIDs), which only works when the digits line up
+            let font = match cell_value {
+                CellValue::Bytes(CellBytes::Inline(_)) => Font::MONOSPACE,
+                _ => Font::default(),
+            };
+            container(
+                text(cell_value.to_string())
+                    .font(font)
+                    .size(13)
+                    .wrapping(Wrapping::None),
+            )
                 .width(Length::Fixed(width))
                 .height(Length::Fixed(ROW_HEIGHT))
                 .padding([2, 8])
