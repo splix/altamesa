@@ -1,3 +1,4 @@
+use crate::cell::{CellValue, Row};
 use crate::columns::{Columns, SAMPLE_ROWS};
 use crate::data_source::DataSource;
 use crate::data_view::DataView;
@@ -10,7 +11,7 @@ const LOAD_BATCH_SIZE: usize = 1000;
 pub struct CsvDataSource {
     headers: Vec<String>,
     columns: Columns,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Row>,
     reader: Option<csv::Reader<BufReader<File>>>,
     eof_reached: bool,
 }
@@ -35,7 +36,7 @@ impl CsvDataSource {
         for _ in 0..SAMPLE_ROWS {
             match reader.records().next() {
                 Some(Ok(record)) => {
-                    rows.push(record.iter().map(|f| f.to_string()).collect());
+                    rows.push(record.iter().map(CellValue::from).collect());
                 }
                 Some(Err(e)) => return Err(Box::new(e)),
                 None => {
@@ -60,7 +61,7 @@ impl DataSource for CsvDataSource {
         &self.headers
     }
 
-    fn get_row(&self, index: usize) -> Option<&Vec<String>> {
+    fn get_row(&self, index: usize) -> Option<&Row> {
         self.rows.get(index)
     }
 
@@ -88,7 +89,7 @@ impl DataSource for CsvDataSource {
         for _ in 0..rows_to_load {
             match reader.records().next() {
                 Some(Ok(record)) => {
-                    let row: Vec<String> = record.iter().map(|f| f.to_string()).collect();
+                    let row: Row = record.iter().map(CellValue::from).collect();
                     self.rows.push(row);
                     loaded = true;
                 }
@@ -145,8 +146,8 @@ mod tests {
         let source = CsvDataSource::new(csv.path()).unwrap();
 
         assert_eq!(source.known_row_count(), 3);
-        assert_eq!(source.get_row(0), Some(&vec!["1".to_string(), "2".to_string()]));
-        assert_eq!(source.get_row(2), Some(&vec!["5".to_string(), "6".to_string()]));
+        assert_eq!(source.get_row(0), Some(&vec!["1".into(), "2".into()]));
+        assert_eq!(source.get_row(2), Some(&vec!["5".into(), "6".into()]));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use crate::cell::Row;
+
 pub const MIN_COLUMN_WIDTH: f32 = 80.0;
 pub const MAX_COLUMN_WIDTH: f32 = 500.0;
 
@@ -36,7 +38,7 @@ impl Columns {
 
     /// Estimate column widths from headers and a sample of rows, so files
     /// open at a reasonable layout without scanning all content.
-    pub fn estimate(headers: &[String], sample: &[Vec<String>]) -> Self {
+    pub fn estimate(headers: &[String], sample: &[Row]) -> Self {
         // Measure display columns, not bytes or chars: multi-byte text
         // (Cyrillic) must not inflate the estimate, while double-width
         // glyphs (CJK) need twice the room
@@ -45,7 +47,7 @@ impl Columns {
         for row in sample {
             for (i, cell) in row.iter().enumerate() {
                 if i < max_chars.len() {
-                    max_chars[i] = max_chars[i].max(cell.width());
+                    max_chars[i] = max_chars[i].max(cell.to_string().width());
                 }
             }
         }
@@ -178,10 +180,16 @@ impl Columns {
 mod tests {
     use super::*;
 
+    use crate::cell::CellValue;
+
+    fn text_row(cells: &[&str]) -> Row {
+        cells.iter().map(|&c| CellValue::from(c)).collect()
+    }
+
     #[test]
     fn test_estimate_uses_longest_content() {
         let headers = vec!["short".to_string(), "long".to_string()];
-        let sample = vec![vec!["x".to_string(), "a".repeat(50)]];
+        let sample = vec![text_row(&["x", &"a".repeat(50)])];
 
         let columns = Columns::estimate(&headers, &sample);
 
@@ -191,7 +199,7 @@ mod tests {
     #[test]
     fn test_estimate_respects_bounds() {
         let headers = vec!["a".to_string(), "b".to_string()];
-        let sample = vec![vec!["1".to_string(), "x".repeat(200)]];
+        let sample = vec![text_row(&["1", &"x".repeat(200)])];
 
         let columns = Columns::estimate(&headers, &sample);
 
@@ -204,7 +212,7 @@ mod tests {
         // 5 CJK glyphs render as 10 columns — same as 10 ASCII chars —
         // while their UTF-8 byte count (15) must not matter
         let headers = vec!["a".to_string(), "b".to_string()];
-        let sample = vec![vec!["漢字漢字漢".to_string(), "abcdefghij".to_string()]];
+        let sample = vec![text_row(&["漢字漢字漢", "abcdefghij"])];
 
         let columns = Columns::estimate(&headers, &sample);
 

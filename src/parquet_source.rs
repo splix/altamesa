@@ -1,9 +1,13 @@
+use crate::cell::{CellBytes, CellValue, Row};
 use crate::columns::{Columns, SAMPLE_ROWS};
-use crate::data_source::{format_bytes, DataSource};
+use crate::data_source::DataSource;
 use crate::data_view::DataView;
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
-use arrow::datatypes::DataType;
+use arrow::array::{
+    Array, ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, RecordBatch, UInt64Array,
+};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Float32Type, Float64Type, Int64Type, UInt64Type};
 use arrow::error::ArrowError;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use parquet::arrow::arrow_reader::{
@@ -11,6 +15,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::errors::ParquetError;
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
@@ -37,6 +42,18 @@ pub struct ParquetDataSource {
     row_group_sizes: Vec<usize>,
     total_rows: usize,
     cache: RowCache,
+    /// Rows currently served as `<decode error>` placeholders. They satisfy
+    /// the cache like normal rows, but a request touching them decodes
+    /// again, so a transient read error heals instead of being cached
+    /// until eviction.
+    failed_rows: Option<Range<usize>>,
+}
+
+/// A decoded window plus the suffix (in global row indexes) that could not
+/// be decoded and was padded with placeholder rows.
+struct DecodedRows {
+    rows: Vec<Row>,
+    failed: Option<Range<usize>>,
 }
 
 impl ParquetDataSource {
@@ -66,6 +83,7 @@ impl ParquetDataSource {
             row_group_sizes,
             total_rows,
             cache: RowCache::new(),
+            failed_rows: None,
         };
 
         source.load_window(0, SAMPLE_ROWS)?;
@@ -81,16 +99,21 @@ impl ParquetDataSource {
         Ok(source)
     }
 
-    /// Decode rows `[from..up_to)` into display strings.
+    /// Decode rows `[from..up_to)` into cell rows.
     ///
     /// Failing to construct the reader is an error, but a batch that fails
     /// mid-decode is not: the remaining rows are filled with an error
     /// placeholder. Dropping them instead would misalign every row below,
     /// and leaving the window short would make the cache unable to satisfy
     /// the range, re-running the failing decode on every scroll event.
-    fn decode_rows(&self, from: usize, up_to: usize) -> Result<Vec<Vec<String>>, ParquetError> {
+    /// The padded suffix is reported back so a later request can retry
+    /// exactly those rows.
+    fn decode_rows(&self, from: usize, up_to: usize) -> Result<DecodedRows, ParquetError> {
         if from >= up_to {
-            return Ok(Vec::new());
+            return Ok(DecodedRows {
+                rows: Vec::new(),
+                failed: None,
+            });
         }
         let start = Instant::now();
 
@@ -116,9 +139,13 @@ impl ParquetDataSource {
                 }
             }
         }
+        // Batches only ever append whole rows, so everything before the
+        // padding is intact data
+        let decoded = rows.len();
         while rows.len() < expected {
             rows.push(error_row(self.headers.len()));
         }
+        let failed = (decoded < expected).then(|| (from + decoded)..up_to);
 
         tracing::debug!(
             from,
@@ -128,7 +155,7 @@ impl ParquetDataSource {
             "decode_rows"
         );
 
-        Ok(rows)
+        Ok(DecodedRows { rows, failed })
     }
 
     /// Decode rows `[from..up_to)` into the cache, replacing previous contents.
@@ -139,8 +166,11 @@ impl ParquetDataSource {
             return Ok(false);
         }
 
-        let rows = self.decode_rows(from, up_to)?;
-        self.cache.replace(from, rows);
+        let decoded = self.decode_rows(from, up_to)?;
+        self.cache.replace(from, decoded.rows);
+        // The old window is gone, so any previously failed rows are either
+        // re-decoded here or evicted; only this decode's failures remain
+        self.failed_rows = decoded.failed;
         Ok(true)
     }
 
@@ -149,10 +179,11 @@ impl ParquetDataSource {
     /// re-decoding thousands of already-formatted rows on every forward
     /// scroll step.
     fn extend_forward(&mut self, keep_from: usize, window_end: usize) -> Result<bool, ParquetError> {
-        let appended = self.decode_rows(self.cache.end(), window_end)?;
-        let loaded = !appended.is_empty();
-        self.cache.append(appended);
+        let decoded = self.decode_rows(self.cache.end(), window_end)?;
+        let loaded = !decoded.rows.is_empty();
+        self.cache.append(decoded.rows);
         self.cache.evict_before(keep_from);
+        self.failed_rows = merge_failed(self.failed_rows.take(), decoded.failed);
         Ok(loaded)
     }
 
@@ -164,10 +195,11 @@ impl ParquetDataSource {
         window_start: usize,
         window_end: usize,
     ) -> Result<bool, ParquetError> {
-        let prepended = self.decode_rows(window_start, self.cache.start())?;
-        let loaded = !prepended.is_empty();
-        self.cache.prepend(window_start, prepended);
+        let decoded = self.decode_rows(window_start, self.cache.start())?;
+        let loaded = !decoded.rows.is_empty();
+        self.cache.prepend(window_start, decoded.rows);
         self.cache.truncate_end(window_end);
+        self.failed_rows = merge_failed(self.failed_rows.take(), decoded.failed);
         Ok(loaded)
     }
 
@@ -201,17 +233,28 @@ impl ParquetDataSource {
     }
 }
 
+/// Union of two failed-row ranges. Rows between them are treated as failed
+/// too — over-retrying a few good rows is cheaper than tracking a list of
+/// ranges the next successful reload clears anyway.
+fn merge_failed(a: Option<Range<usize>>, b: Option<Range<usize>>) -> Option<Range<usize>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.start.min(b.start)..a.end.max(b.end)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 /// A row the footer promises but the data pages cannot deliver.
-fn error_row(num_columns: usize) -> Vec<String> {
-    let mut row = vec![String::new(); num_columns];
+fn error_row(num_columns: usize) -> Row {
+    let mut row = vec![CellValue::Empty; num_columns];
     if let Some(first) = row.first_mut() {
-        *first = "<decode error>".to_string();
+        *first = "<decode error>".into();
     }
     row
 }
 
-/// Convert a batch to display strings and append them to `rows`.
-fn append_batch(batch: &RecordBatch, rows: &mut Vec<Vec<String>>) -> Result<(), ArrowError> {
+/// Convert a batch to cell rows and append them to `rows`.
+fn append_batch(batch: &RecordBatch, rows: &mut Vec<Row>) -> Result<(), ArrowError> {
     let options = FormatOptions::default();
     let formatters: Vec<CellFormatter> = batch
         .columns()
@@ -226,13 +269,10 @@ fn append_batch(batch: &RecordBatch, rows: &mut Vec<Vec<String>>) -> Result<(), 
     Ok(())
 }
 
-/// How one column renders its cells.
+/// How one column turns its values into cells.
 enum CellFormatter<'a> {
-    /// Binary values bypass arrow's hex formatter and go through the shared
-    /// [`format_bytes`] rule instead, so bytes look the same as in other
-    /// file formats. `format_bytes` sizes a value from the slice length —
-    /// which comes from offsets, never the content buffer — so long blobs
-    /// cost nothing to render as a size hint.
+    /// Binary values become [`CellBytes`], sized from the offsets buffer —
+    /// never the content — so long blobs cost nothing to keep as a size hint.
     Binary {
         /// The original column, for null checks.
         column: &'a ArrayRef,
@@ -243,9 +283,21 @@ enum CellFormatter<'a> {
         /// which is what a dictionary-to-plain cast would do.
         keys: Option<Vec<usize>>,
     },
+    /// Numeric columns, cast once per batch to a canonical width so cells
+    /// carry typed numbers instead of pre-rendered text.
+    Int(Int64Array),
+    /// u64 is the one integer width i64 cannot hold, so it keeps its own array.
+    UInt(UInt64Array),
+    Float32(Float32Array),
+    Float64(Float64Array),
     /// Everything else goes through arrow's formatter, which handles
     /// timestamps, dates, decimals, and nested types.
-    Display(ArrayFormatter<'a>),
+    Display {
+        /// The original column, for null checks — the formatter would
+        /// render nulls as text instead of [`CellValue::Empty`].
+        column: &'a ArrayRef,
+        formatter: ArrayFormatter<'a>,
+    },
 }
 
 impl<'a> CellFormatter<'a> {
@@ -264,14 +316,31 @@ impl<'a> CellFormatter<'a> {
                     keys: Some(dictionary.normalized_keys()),
                 })
             }
-            _ => Ok(Self::Display(ArrayFormatter::try_new(
-                column.as_ref(),
-                options,
-            )?)),
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32 => Ok(Self::Int(
+                cast(column, &DataType::Int64)?.as_primitive::<Int64Type>().clone(),
+            )),
+            DataType::UInt64 => Ok(Self::UInt(column.as_primitive::<UInt64Type>().clone())),
+            // Float16 has no cell shape of its own; f32 holds it exactly
+            DataType::Float16 | DataType::Float32 => Ok(Self::Float32(
+                cast(column, &DataType::Float32)?.as_primitive::<Float32Type>().clone(),
+            )),
+            DataType::Float64 => Ok(Self::Float64(
+                column.as_primitive::<Float64Type>().clone(),
+            )),
+            _ => Ok(Self::Display {
+                column,
+                formatter: ArrayFormatter::try_new(column.as_ref(), options)?,
+            }),
         }
     }
 
-    fn cell(&self, row: usize) -> String {
+    fn cell(&self, row: usize) -> CellValue {
         match self {
             Self::Binary {
                 column,
@@ -279,14 +348,36 @@ impl<'a> CellFormatter<'a> {
                 keys,
             } => {
                 if column.is_null(row) {
-                    String::new()
+                    CellValue::Empty
                 } else {
                     let index = keys.as_ref().map_or(row, |keys| keys[row]);
-                    format_bytes(byte_value(values, index))
+                    CellValue::Bytes(CellBytes::from(byte_value(values, index)))
                 }
             }
-            Self::Display(formatter) => formatter.value(row).to_string(),
+            Self::Int(array) => number_cell(array, row, |v| v.into()),
+            Self::UInt(array) => number_cell(array, row, |v| v.into()),
+            Self::Float32(array) => number_cell(array, row, |v| v.into()),
+            Self::Float64(array) => number_cell(array, row, |v| v.into()),
+            Self::Display { column, formatter } => {
+                if column.is_null(row) {
+                    CellValue::Empty
+                } else {
+                    formatter.value(row).to_string().into()
+                }
+            }
         }
+    }
+}
+
+fn number_cell<T: arrow::datatypes::ArrowPrimitiveType>(
+    array: &arrow::array::PrimitiveArray<T>,
+    row: usize,
+    to_cell: impl Fn(T::Native) -> CellValue,
+) -> CellValue {
+    if array.is_null(row) {
+        CellValue::Empty
+    } else {
+        to_cell(array.value(row))
     }
 }
 
@@ -317,7 +408,7 @@ impl DataSource for ParquetDataSource {
         &self.headers
     }
 
-    fn get_row(&self, index: usize) -> Option<&Vec<String>> {
+    fn get_row(&self, index: usize) -> Option<&Row> {
         self.cache.get(index)
     }
 
@@ -333,13 +424,23 @@ impl DataSource for ParquetDataSource {
 
     fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool {
         // Callers routinely ask beyond the end; the total is always exact
-        if self.cache.covers(from, up_to.min(self.total_rows)) {
+        let up_to_clamped = up_to.min(self.total_rows);
+
+        // Placeholder rows satisfy the cache like normal rows, but serving
+        // them again would make one transient read error permanent — a
+        // request touching them forces a fresh decode instead
+        let retry_failed = self
+            .failed_rows
+            .as_ref()
+            .is_some_and(|failed| from < failed.end && up_to_clamped > failed.start);
+        if !retry_failed && self.cache.covers(from, up_to_clamped) {
             return false;
         }
 
         tracing::debug!(
             from,
             up_to,
+            retry_failed,
             cache_start = self.cache.start(),
             cache_end = self.cache.end(),
             "ensure_rows_loaded: cache miss"
@@ -348,7 +449,9 @@ impl DataSource for ParquetDataSource {
         let window_start = from.saturating_sub(READ_BEHIND_ROWS);
         let window_end = up_to.max(from + READ_AHEAD_ROWS).min(self.total_rows);
 
-        let result = if self.cache.is_empty() {
+        // The extend paths keep existing cached rows, so retrying failed
+        // rows needs the full reload
+        let result = if retry_failed || self.cache.is_empty() {
             self.load_window(window_start, window_end)
         } else if window_start >= self.cache.start()
             && window_start <= self.cache.end()
@@ -446,14 +549,8 @@ mod tests {
         let file = write_parquet(&people_batch(3), 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(
-            source.get_row(0),
-            Some(&vec!["Name0".to_string(), "0".to_string()])
-        );
-        assert_eq!(
-            source.get_row(2),
-            Some(&vec!["Name2".to_string(), "2".to_string()])
-        );
+        assert_eq!(source.get_row(0), Some(&vec!["Name0".into(), 0i64.into()]));
+        assert_eq!(source.get_row(2), Some(&vec!["Name2".into(), 2i64.into()]));
     }
 
     #[test]
@@ -465,8 +562,8 @@ mod tests {
         assert!(source.load_window(120, 130).unwrap());
 
         assert!(source.get_row(119).is_none());
-        assert_eq!(source.get_row(120).unwrap()[0], "Name120");
-        assert_eq!(source.get_row(129).unwrap()[0], "Name129");
+        assert_eq!(source.get_row(120).unwrap()[0], "Name120".into());
+        assert_eq!(source.get_row(129).unwrap()[0], "Name129".into());
         assert!(source.get_row(130).is_none());
     }
 
@@ -478,9 +575,9 @@ mod tests {
         // 45..155 covers a tail, two full groups, and a head
         assert!(source.load_window(45, 155).unwrap());
 
-        assert_eq!(source.get_row(45).unwrap()[0], "Name45");
-        assert_eq!(source.get_row(100).unwrap()[0], "Name100");
-        assert_eq!(source.get_row(154).unwrap()[0], "Name154");
+        assert_eq!(source.get_row(45).unwrap()[0], "Name45".into());
+        assert_eq!(source.get_row(100).unwrap()[0], "Name100".into());
+        assert_eq!(source.get_row(154).unwrap()[0], "Name154".into());
         assert!(source.get_row(155).is_none());
     }
 
@@ -491,7 +588,7 @@ mod tests {
 
         // Initial cache holds only the sample; row 150 is a miss
         assert!(source.ensure_rows_loaded(150, 160));
-        assert_eq!(source.get_row(150).unwrap()[0], "Name150");
+        assert_eq!(source.get_row(150).unwrap()[0], "Name150".into());
 
         // Second request for the same window is served from cache
         assert!(!source.ensure_rows_loaded(150, 160));
@@ -506,8 +603,8 @@ mod tests {
         // grow forward without discarding the already-decoded head
         assert!(source.ensure_rows_loaded(150, 160));
 
-        assert_eq!(source.get_row(0).unwrap()[0], "Name0");
-        assert_eq!(source.get_row(199).unwrap()[0], "Name199");
+        assert_eq!(source.get_row(0).unwrap()[0], "Name0".into());
+        assert_eq!(source.get_row(199).unwrap()[0], "Name199".into());
     }
 
     #[test]
@@ -519,9 +616,9 @@ mod tests {
         source.load_window(120, 200).unwrap();
         assert!(source.ensure_rows_loaded(100, 110));
 
-        assert_eq!(source.get_row(100).unwrap()[0], "Name100");
+        assert_eq!(source.get_row(100).unwrap()[0], "Name100".into());
         // The old tail rows survived the prepend
-        assert_eq!(source.get_row(199).unwrap()[0], "Name199");
+        assert_eq!(source.get_row(199).unwrap()[0], "Name199".into());
     }
 
     #[test]
@@ -531,7 +628,7 @@ mod tests {
 
         // The viewport routinely requests past the end of short files
         assert!(!source.ensure_rows_loaded(0, 1000));
-        assert_eq!(source.get_row(9).unwrap()[0], "Name9");
+        assert_eq!(source.get_row(9).unwrap()[0], "Name9".into());
     }
 
     #[test]
@@ -576,11 +673,40 @@ mod tests {
         let source = ParquetDataSource::new(file.path()).unwrap();
 
         let row = source.get_row(0).unwrap();
-        assert_eq!(row[0], "true");
-        assert_eq!(row[1], "9999999999");
-        assert_eq!(row[2], "0.1234567890123456");
-        assert!(row[3].starts_with("1970-01-01T00:00:00"));
-        assert_eq!(row[4], "01020304");
+        assert_eq!(row[0], "true".into());
+        assert_eq!(row[1], 9999999999i64.into());
+        assert_eq!(row[2], 0.1234567890123456f64.into());
+        assert!(row[3].to_string().starts_with("1970-01-01T00:00:00"));
+        assert_eq!(row[4], CellValue::Bytes(CellBytes::Inline(vec![1, 2, 3, 4])));
+    }
+
+    #[test]
+    fn test_uint64_beyond_i64_range() {
+        let batch = RecordBatch::try_from_iter(vec![(
+            "u",
+            Arc::new(UInt64Array::from(vec![u64::MAX])) as ArrayRef,
+        )])
+        .unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(source.get_row(0).unwrap()[0], u64::MAX.into());
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "18446744073709551615");
+    }
+
+    #[test]
+    fn test_float32_keeps_its_own_precision() {
+        let batch = RecordBatch::try_from_iter(vec![(
+            "f",
+            Arc::new(Float32Array::from(vec![0.1f32])) as ArrayRef,
+        )])
+        .unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        // Widened to f64 this would render as 0.10000000149011612
+        assert_eq!(source.get_row(0).unwrap()[0], 0.1f32.into());
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "0.1");
     }
 
     #[test]
@@ -594,9 +720,9 @@ mod tests {
         let file = write_parquet(&batch, 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(source.get_row(0).unwrap()[0], "01020304");
-        assert_eq!(source.get_row(1).unwrap()[0], "5a".repeat(32));
-        assert_eq!(source.get_row(2).unwrap()[0], "<4096 bytes>");
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "01020304");
+        assert_eq!(source.get_row(1).unwrap()[0].to_string(), "5a".repeat(32));
+        assert_eq!(source.get_row(2).unwrap()[0], CellValue::Bytes(CellBytes::Size(4096)));
     }
 
     #[test]
@@ -610,8 +736,8 @@ mod tests {
         let file = write_parquet(&batch, 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(source.get_row(0).unwrap()[0], "ab".repeat(16));
-        assert_eq!(source.get_row(1).unwrap()[0], "01".repeat(16));
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "ab".repeat(16));
+        assert_eq!(source.get_row(1).unwrap()[0].to_string(), "01".repeat(16));
     }
 
     #[test]
@@ -624,7 +750,7 @@ mod tests {
         let file = write_parquet(&batch, 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(source.get_row(0).unwrap()[0], "<64 bytes>");
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "<64 bytes>");
     }
 
     #[test]
@@ -637,9 +763,9 @@ mod tests {
         let file = write_parquet(&batch, 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(source.get_row(0).unwrap()[0], "01020304");
-        assert_eq!(source.get_row(1).unwrap()[0], "0506");
-        assert_eq!(source.get_row(2).unwrap()[0], "01020304");
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "01020304");
+        assert_eq!(source.get_row(1).unwrap()[0].to_string(), "0506");
+        assert_eq!(source.get_row(2).unwrap()[0].to_string(), "01020304");
     }
 
     #[test]
@@ -655,14 +781,8 @@ mod tests {
         let source = ParquetDataSource::new(file.path()).unwrap();
 
         assert_eq!(source.headers(), &["id", "optional_name"]);
-        assert_eq!(
-            source.get_row(0),
-            Some(&vec!["1".to_string(), "Alice".to_string()])
-        );
-        assert_eq!(
-            source.get_row(1),
-            Some(&vec!["2".to_string(), "".to_string()])
-        );
+        assert_eq!(source.get_row(0), Some(&vec![1i64.into(), "Alice".into()]));
+        assert_eq!(source.get_row(1), Some(&vec![2i64.into(), CellValue::Empty]));
     }
 
     #[test]
@@ -714,8 +834,40 @@ mod tests {
         let source = ParquetDataSource::new(corrupt.path()).unwrap();
 
         assert_eq!(source.known_row_count(), 10);
-        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>");
-        assert_eq!(source.get_row(9).unwrap()[0], "<decode error>");
+        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>".into());
+        assert_eq!(source.get_row(9).unwrap()[0], "<decode error>".into());
+    }
+
+    #[test]
+    fn test_decode_error_rows_retried_after_transient_failure() {
+        let file = write_parquet(&people_batch(10), 1000);
+        let good_bytes = std::fs::read(file.path()).unwrap();
+
+        // Same corruption as above: data pages wrecked, footer intact
+        let mut bad_bytes = good_bytes.clone();
+        for byte in &mut bad_bytes[4..40] {
+            *byte = 0;
+        }
+
+        let mut broken = NamedTempFile::new().unwrap();
+        broken.write_all(&bad_bytes).unwrap();
+        broken.flush().unwrap();
+
+        let mut source = ParquetDataSource::new(broken.path()).unwrap();
+        assert_eq!(source.get_row(0).unwrap()[0], "<decode error>".into());
+
+        // The error was transient: the file heals in place (same footer)
+        let mut restored = broken.reopen().unwrap();
+        restored.write_all(&good_bytes).unwrap();
+        restored.flush().unwrap();
+
+        // A request touching the placeholder rows must decode again...
+        assert!(source.ensure_rows_loaded(0, 10));
+        assert_eq!(source.get_row(0).unwrap()[0], "Name0".into());
+        assert_eq!(source.get_row(9).unwrap()[0], "Name9".into());
+
+        // ...and once healed the range is served from cache again
+        assert!(!source.ensure_rows_loaded(0, 10));
     }
 
     #[test]

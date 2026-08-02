@@ -1,5 +1,6 @@
+use crate::cell::{CellBytes, CellValue, Row};
 use crate::columns::{Columns, SAMPLE_ROWS};
-use crate::data_source::{format_bytes, DataSource};
+use crate::data_source::DataSource;
 use crate::data_view::DataView;
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use apache_avro::types::Value;
@@ -295,8 +296,8 @@ fn extract_headers_from_schema(schema: &apache_avro::Schema) -> Vec<String> {
     }
 }
 
-/// Convert an Avro Value to a row of strings
-fn avro_value_to_row(value: &Value, headers: &[String]) -> Vec<String> {
+/// Convert an Avro Value to a row of cells
+fn avro_value_to_row(value: &Value, headers: &[String]) -> Row {
     match value {
         Value::Record(fields) => {
             // Fields come as (name, value) pairs; we need to match them to header order
@@ -308,61 +309,68 @@ fn avro_value_to_row(value: &Value, headers: &[String]) -> Vec<String> {
                 .map(|h| {
                     field_map
                         .get(h.as_str())
-                        .map(|v| avro_value_to_string(v))
-                        .unwrap_or_default()
+                        .map(|v| avro_value_to_cell(v))
+                        .unwrap_or(CellValue::Empty)
                 })
                 .collect()
         }
-        _ => vec![avro_value_to_string(value)],
+        _ => vec![avro_value_to_cell(value)],
     }
 }
 
-/// Convert an Avro Value to a display string
-fn avro_value_to_string(value: &Value) -> String {
+/// Convert an Avro Value to a cell, keeping typed values typed. Types
+/// without a dedicated cell shape yet (timestamps, decimals, nested
+/// structures) become their display text.
+fn avro_value_to_cell(value: &Value) -> CellValue {
     match value {
-        Value::Null => String::new(),
-        Value::Boolean(b) => b.to_string(),
-        Value::Int(i) => i.to_string(),
-        Value::Long(l) => l.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::Double(d) => d.to_string(),
-        Value::Bytes(b) => format_bytes(b),
-        Value::String(s) => s.clone(),
-        Value::Fixed(_, b) => format_bytes(b),
-        Value::Enum(_, s) => s.clone(),
-        Value::Union(_, inner) => avro_value_to_string(inner),
+        Value::Null => CellValue::Empty,
+        Value::Boolean(b) => b.to_string().into(),
+        Value::Int(i) => (*i as i64).into(),
+        Value::Long(l) => (*l).into(),
+        Value::Float(f) => (*f).into(),
+        Value::Double(d) => (*d).into(),
+        Value::Bytes(b) => CellValue::Bytes(CellBytes::from(b.as_slice())),
+        Value::String(s) => s.clone().into(),
+        Value::Fixed(_, b) => CellValue::Bytes(CellBytes::from(b.as_slice())),
+        Value::Enum(_, s) => s.clone().into(),
+        Value::Union(_, inner) => avro_value_to_cell(inner),
         Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(avro_value_to_string).collect();
-            format!("[{}]", items.join(", "))
+            let items: Vec<String> = arr.iter().map(avro_value_display).collect();
+            format!("[{}]", items.join(", ")).into()
         }
         Value::Map(map) => {
             let items: Vec<String> = map
                 .iter()
-                .map(|(k, v)| format!("{}: {}", k, avro_value_to_string(v)))
+                .map(|(k, v)| format!("{}: {}", k, avro_value_display(v)))
                 .collect();
-            format!("{{{}}}", items.join(", "))
+            format!("{{{}}}", items.join(", ")).into()
         }
         Value::Record(fields) => {
             let items: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", k, avro_value_to_string(v)))
+                .map(|(k, v)| format!("{}: {}", k, avro_value_display(v)))
                 .collect();
-            format!("{{{}}}", items.join(", "))
+            format!("{{{}}}", items.join(", ")).into()
         }
-        Value::Date(d) => format!("date({})", d),
-        Value::Decimal(d) => format!("{:?}", d),
-        Value::TimeMillis(t) => format!("time({}ms)", t),
-        Value::TimeMicros(t) => format!("time({}µs)", t),
-        Value::TimestampMillis(t) => format!("ts({}ms)", t),
-        Value::TimestampMicros(t) => format!("ts({}µs)", t),
-        Value::TimestampNanos(t) => format!("ts({}ns)", t),
-        Value::LocalTimestampMillis(t) => format!("local_ts({}ms)", t),
-        Value::LocalTimestampMicros(t) => format!("local_ts({}µs)", t),
-        Value::LocalTimestampNanos(t) => format!("local_ts({}ns)", t),
-        Value::Duration(d) => format!("{:?}", d),
-        Value::Uuid(u) => u.to_string(),
-        Value::BigDecimal(d) => d.to_string(),
+        Value::Date(d) => format!("date({})", d).into(),
+        Value::Decimal(d) => format!("{:?}", d).into(),
+        Value::TimeMillis(t) => format!("time({}ms)", t).into(),
+        Value::TimeMicros(t) => format!("time({}µs)", t).into(),
+        Value::TimestampMillis(t) => format!("ts({}ms)", t).into(),
+        Value::TimestampMicros(t) => format!("ts({}µs)", t).into(),
+        Value::TimestampNanos(t) => format!("ts({}ns)", t).into(),
+        Value::LocalTimestampMillis(t) => format!("local_ts({}ms)", t).into(),
+        Value::LocalTimestampMicros(t) => format!("local_ts({}µs)", t).into(),
+        Value::LocalTimestampNanos(t) => format!("local_ts({}ns)", t).into(),
+        Value::Duration(d) => format!("{:?}", d).into(),
+        Value::Uuid(u) => u.to_string().into(),
+        Value::BigDecimal(d) => d.to_string().into(),
     }
+}
+
+/// Display text of a value nested inside an array, map, or record.
+fn avro_value_display(value: &Value) -> String {
+    avro_value_to_cell(value).to_string()
 }
 
 impl DataSource for AvroDataSource {
@@ -370,7 +378,7 @@ impl DataSource for AvroDataSource {
         &self.headers
     }
 
-    fn get_row(&self, index: usize) -> Option<&Vec<String>> {
+    fn get_row(&self, index: usize) -> Option<&Row> {
         self.cache.get(index)
     }
 
@@ -522,19 +530,11 @@ mod tests {
         assert_eq!(source.known_row_count(), 2);
         assert_eq!(
             source.get_row(0),
-            Some(&vec![
-                "Alice".to_string(),
-                "30".to_string(),
-                "NYC".to_string()
-            ])
+            Some(&vec!["Alice".into(), 30i64.into(), "NYC".into()])
         );
         assert_eq!(
             source.get_row(1),
-            Some(&vec![
-                "Bob".to_string(),
-                "25".to_string(),
-                "LA".to_string()
-            ])
+            Some(&vec!["Bob".into(), 25i64.into(), "LA".into()])
         );
     }
 
@@ -620,21 +620,21 @@ mod tests {
 
         // Verify a late row
         let row = source.get_row(180).unwrap();
-        assert_eq!(row[0], "Name180");
+        assert_eq!(row[0], "Name180".into());
 
         // Seek backward to the beginning
         source.ensure_rows_loaded(0, 50);
         let row = source.get_row(0).unwrap();
-        assert_eq!(row[0], "Name0");
+        assert_eq!(row[0], "Name0".into());
         let row = source.get_row(10).unwrap();
-        assert_eq!(row[0], "Name10");
+        assert_eq!(row[0], "Name10".into());
 
         // Seek to a middle block
         source.ensure_rows_loaded(75, 125);
         let row = source.get_row(75).unwrap();
-        assert_eq!(row[0], "Name75");
+        assert_eq!(row[0], "Name75".into());
         let row = source.get_row(99).unwrap();
-        assert_eq!(row[0], "Name99");
+        assert_eq!(row[0], "Name99".into());
     }
 
     #[test]
@@ -653,19 +653,19 @@ mod tests {
 
         // Jump deep into the file; the read-ahead caches ~[12_000, 22_000)
         source.ensure_rows_loaded(12_000, 12_050);
-        assert_eq!(source.get_row(12_000).unwrap()[0], "Name12000");
+        assert_eq!(source.get_row(12_000).unwrap()[0], "Name12000".into());
         assert!(!source.is_eof());
 
         // Step just above the cache start: the gap is prepended and the
         // reader is left at the old cache start, not the cache end
         source.ensure_rows_loaded(11_950, 12_000);
-        assert_eq!(source.get_row(11_950).unwrap()[0], "Name11950");
+        assert_eq!(source.get_row(11_950).unwrap()[0], "Name11950".into());
 
         // Growing the window forward now must continue with the rows after
         // the cache end — not re-read from the reader's physical position
         source.ensure_rows_loaded(11_950, 22_050);
-        assert_eq!(source.get_row(22_000).unwrap()[0], "Name22000");
-        assert_eq!(source.get_row(22_049).unwrap()[0], "Name22049");
+        assert_eq!(source.get_row(22_000).unwrap()[0], "Name22000".into());
+        assert_eq!(source.get_row(22_049).unwrap()[0], "Name22049".into());
     }
 
     #[test]
@@ -737,12 +737,9 @@ mod tests {
         assert_eq!(source.headers(), &["id", "optional_name"]);
         assert_eq!(
             source.get_row(0),
-            Some(&vec!["1".to_string(), "Alice".to_string()])
+            Some(&vec![1i64.into(), "Alice".into()])
         );
-        assert_eq!(
-            source.get_row(1),
-            Some(&vec!["2".to_string(), "".to_string()])
-        );
+        assert_eq!(source.get_row(1), Some(&vec![2i64.into(), CellValue::Empty]));
     }
 
     #[test]
@@ -760,6 +757,7 @@ mod tests {
             "fields": [
                 {"name": "bool_field", "type": "boolean"},
                 {"name": "long_field", "type": "long"},
+                {"name": "float_field", "type": "float"},
                 {"name": "double_field", "type": "double"},
                 {"name": "bytes_field", "type": "bytes"}
             ]
@@ -771,6 +769,8 @@ mod tests {
             vec![vec![
                 ("bool_field", Value::Boolean(true)),
                 ("long_field", Value::Long(9999999999i64)),
+                // Widened to f64 this would render as 0.10000000149011612
+                ("float_field", Value::Float(0.1f32)),
                 // A value needing full f64 precision, so a formatter that
                 // loses digits (e.g. via f32) fails this test
                 ("double_field", Value::Double(0.1234567890123456)),
@@ -781,9 +781,12 @@ mod tests {
         let source = AvroDataSource::new(file.path()).unwrap();
         let row = source.get_row(0).unwrap();
 
-        assert_eq!(row[0], "true");
-        assert_eq!(row[1], "9999999999");
-        assert_eq!(row[2], "0.1234567890123456");
-        assert_eq!(row[3], "01020304");
+        assert_eq!(row[0], "true".into());
+        assert_eq!(row[1], 9999999999i64.into());
+        assert_eq!(row[2], 0.1f32.into());
+        assert_eq!(row[2].to_string(), "0.1");
+        assert_eq!(row[3], 0.1234567890123456f64.into());
+        assert_eq!(row[4], CellValue::Bytes(CellBytes::Inline(vec![1, 2, 3, 4])));
+        assert_eq!(row[4].to_string(), "01020304");
     }
 }

@@ -1,3 +1,4 @@
+use crate::cell::CellValue;
 use crate::data_view::TableData;
 use crate::{ColumnResizeState, Message};
 use iced::mouse::Cursor;
@@ -309,7 +310,7 @@ fn build_data_rows(
 }
 
 fn build_data_row(
-    row_data: &[String],
+    row_data: &[CellValue],
     column_widths: &[f32],
     is_even: bool,
 ) -> Element<'static, Message> {
@@ -326,7 +327,7 @@ fn build_data_row(
         .enumerate()
         .map(|(i, cell_value)| {
             let width = column_widths.get(i).copied().unwrap_or(100.0);
-            container(text(cell_value.clone()).size(13).wrapping(Wrapping::None))
+            container(text(cell_value.to_string()).size(13).wrapping(Wrapping::None))
                 .width(Length::Fixed(width))
                 .height(Length::Fixed(ROW_HEIGHT))
                 .padding([2, 8])

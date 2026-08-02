@@ -1,17 +1,19 @@
+use crate::cell::Row;
+
 /// Read-ahead chunk: when loading, read at least this many rows
 /// so the cache stays warm for nearby scrolling.
 pub const READ_AHEAD_ROWS: usize = 10_000;
 
-/// Sliding window of decoded display rows.
+/// Sliding window of decoded rows.
 ///
 /// Every data source decodes rows from a different storage layout, but they
-/// all serve the viewport from one contiguous run of stringified rows.
+/// all serve the viewport from one contiguous run of decoded rows.
 /// Keeping the window bookkeeping in one place leaves the sources with only
 /// the format-specific decoding.
 pub struct RowCache {
     /// Global row index of the first cached row.
     start: usize,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Row>,
 }
 
 impl RowCache {
@@ -41,12 +43,12 @@ impl RowCache {
     }
 
     /// Row by global index; None when outside the cached window.
-    pub fn get(&self, index: usize) -> Option<&Vec<String>> {
+    pub fn get(&self, index: usize) -> Option<&Row> {
         self.rows.get(index.checked_sub(self.start)?)
     }
 
     /// The cached rows, in window order. Used for content sampling.
-    pub fn rows(&self) -> &[Vec<String>] {
+    pub fn rows(&self) -> &[Row] {
         &self.rows
     }
 
@@ -56,24 +58,24 @@ impl RowCache {
     }
 
     /// Discard everything and start a new window at `start`.
-    pub fn replace(&mut self, start: usize, rows: Vec<Vec<String>>) {
+    pub fn replace(&mut self, start: usize, rows: Vec<Row>) {
         self.start = start;
         self.rows = rows;
     }
 
     /// Add one row at the end of the window.
-    pub fn push(&mut self, row: Vec<String>) {
+    pub fn push(&mut self, row: Row) {
         self.rows.push(row);
     }
 
     /// Add rows at the end of the window.
-    pub fn append(&mut self, mut rows: Vec<Vec<String>>) {
+    pub fn append(&mut self, mut rows: Vec<Row>) {
         self.rows.append(&mut rows);
     }
 
     /// Add rows immediately before the current window, moving the start
     /// back to `start`. The caller must supply exactly the gap rows.
-    pub fn prepend(&mut self, start: usize, mut rows: Vec<Vec<String>>) {
+    pub fn prepend(&mut self, start: usize, mut rows: Vec<Row>) {
         debug_assert_eq!(start + rows.len(), self.start);
         rows.append(&mut self.rows);
         self.rows = rows;
@@ -115,11 +117,13 @@ impl RowCache {
 mod tests {
     use super::*;
 
-    fn row(n: usize) -> Vec<String> {
-        vec![n.to_string()]
+    use crate::cell::CellValue;
+
+    fn row(n: usize) -> Row {
+        vec![CellValue::from(n.to_string())]
     }
 
-    fn rows(range: std::ops::Range<usize>) -> Vec<Vec<String>> {
+    fn rows(range: std::ops::Range<usize>) -> Vec<Row> {
         range.map(row).collect()
     }
 

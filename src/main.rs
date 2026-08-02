@@ -1,4 +1,5 @@
 mod avro_source;
+mod cell;
 mod columns;
 mod csv_source;
 mod data_source;
