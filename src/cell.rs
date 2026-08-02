@@ -81,6 +81,20 @@ impl From<&[u8]> for CellBytes {
     }
 }
 
+impl CellValue {
+    /// The value as clipboard text, or None when there is nothing real to
+    /// copy: no value at all, a value that has not loaded yet, or binary
+    /// whose content was not retained (copying its size hint would put a
+    /// made-up string on the clipboard).
+    pub fn clipboard_text(&self) -> Option<String> {
+        match self {
+            Self::Empty | Self::Pending => None,
+            Self::Bytes(CellBytes::Size(_)) => None,
+            other => Some(other.to_string()),
+        }
+    }
+}
+
 impl fmt::Display for CellValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -200,6 +214,30 @@ mod tests {
     #[test]
     fn test_pending_displays_as_nothing() {
         assert_eq!(CellValue::Pending.to_string(), "");
+    }
+
+    #[test]
+    fn test_clipboard_text_for_values() {
+        assert_eq!(
+            CellValue::from("hello").clipboard_text(),
+            Some("hello".to_string())
+        );
+        assert_eq!(CellValue::from(42i64).clipboard_text(), Some("42".to_string()));
+        assert_eq!(
+            CellValue::from(&[0x01u8, 0xab][..]).clipboard_text(),
+            Some("01ab".to_string())
+        );
+    }
+
+    #[test]
+    fn test_no_clipboard_text_without_content() {
+        assert_eq!(CellValue::Empty.clipboard_text(), None);
+        assert_eq!(CellValue::Pending.clipboard_text(), None);
+        // Size-only binary: the content is gone, only the length is known
+        assert_eq!(
+            CellValue::Bytes(CellBytes::Size(4096)).clipboard_text(),
+            None
+        );
     }
 
     #[test]

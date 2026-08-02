@@ -5,7 +5,7 @@ use iced::mouse::Cursor;
 use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, scrollable, text, Action, Column, Row};
+use iced::widget::{column, container, mouse_area, scrollable, text, Action, Column, Row};
 use iced::alignment::{Horizontal, Vertical};
 use iced::{Background, Border, Color, Element, Event, Fill, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 
@@ -354,7 +354,7 @@ fn build_data_row(
                     .wrapping(Wrapping::None)
                     .into(),
             };
-            container(content)
+            let cell = container(content)
                 .align_x(align)
                 .align_y(Vertical::Center)
                 .width(Length::Fixed(width))
@@ -369,7 +369,9 @@ fn build_data_row(
                         radius: 0.0.into(),
                     },
                     ..Default::default()
-                })
+                });
+            mouse_area(cell)
+                .on_right_press(Message::OpenCellMenu(cell_value.clipboard_text()))
                 .into()
         })
         .collect();

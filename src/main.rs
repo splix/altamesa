@@ -1,5 +1,6 @@
 mod avro_source;
 mod cell;
+mod cell_menu;
 mod columns;
 mod csv_source;
 mod data_source;
@@ -9,13 +10,14 @@ mod virtual_table;
 
 use avro_source::AvroDataSource;
 use cell::Row;
+use cell_menu::CellMenu;
 use columns::{Columns, SAMPLE_ROWS};
 use csv_source::CsvDataSource;
 use data_source::TableData;
 use iced::keyboard::{self, Key};
 use iced::widget::scrollable::Viewport;
-use iced::widget::{center, column, container, text};
-use iced::{window, Element, Fill, Size, Subscription, Task, Theme};
+use iced::widget::{center, column, container, mouse_area, stack, text};
+use iced::{window, Element, Fill, Point, Size, Subscription, Task, Theme};
 use parquet_source::ParquetDataSource;
 use std::env;
 use std::path::PathBuf;
@@ -80,6 +82,14 @@ pub enum Message {
     ColumnResizeMove(f32),
     /// Finished resizing column
     ColumnResizeEnd,
+    /// Cursor moved; keeps the position the cell menu opens at.
+    PointerMoved(Point),
+    /// Right-click on a cell. The payload is the cell's clipboard text,
+    /// None when the cell has nothing to copy.
+    OpenCellMenu(Option<String>),
+    CloseCellMenu,
+    /// Put the value on the system clipboard and close the menu.
+    CopyCell(String),
     /// A background load finished.
     Loaded(LoadOutcome),
     NoOp,
@@ -102,6 +112,11 @@ struct App {
     viewport_width: f32,
     error: Option<String>,
     column_resize: Option<ColumnResizeState>,
+    /// Context menu over a cell, when open.
+    cell_menu: Option<CellMenu>,
+    /// Last known cursor position — right-press events carry no position,
+    /// so the menu anchors to the position tracked here.
+    pointer: Point,
     /// Snapshot of the source's counters so scroll math never needs the lock.
     total_rows: usize,
     is_eof: bool,
@@ -177,6 +192,8 @@ impl App {
             viewport_width: 800.0,
             error,
             column_resize: None,
+            cell_menu: None,
+            pointer: Point::ORIGIN,
             total_rows: 0,
             is_eof: false,
             loading: false,
@@ -243,6 +260,26 @@ impl App {
             Message::ColumnResizeEnd => {
                 self.column_resize = None;
                 Task::none()
+            }
+            Message::PointerMoved(position) => {
+                self.pointer = position;
+                Task::none()
+            }
+            Message::OpenCellMenu(copy_value) => {
+                self.cell_menu = Some(CellMenu::open(
+                    self.pointer,
+                    copy_value,
+                    Size::new(self.viewport_width, self.viewport_height),
+                ));
+                Task::none()
+            }
+            Message::CloseCellMenu => {
+                self.cell_menu = None;
+                Task::none()
+            }
+            Message::CopyCell(value) => {
+                self.cell_menu = None;
+                iced::clipboard::write(value)
             }
             Message::Loaded(outcome) => {
                 self.loading = false;
@@ -312,6 +349,7 @@ impl App {
                     Key::Named(keyboard::key::Named::PageDown) => Some(Message::PageDown),
                     Key::Named(keyboard::key::Named::Home) => Some(Message::Home),
                     Key::Named(keyboard::key::Named::End) => Some(Message::End),
+                    Key::Named(keyboard::key::Named::Escape) => Some(Message::CloseCellMenu),
                     _ => None,
                 },
                 _ => None,
@@ -368,11 +406,20 @@ impl App {
             self.is_eof,
         );
 
-        // Combine table and status bar
-        container(column![table_view, status_bar].spacing(0))
-            .width(Fill)
-            .height(Fill)
-            .into()
+        // Track the pointer for menu placement, and let a click outside
+        // the menu dismiss it (a no-op while no menu is open)
+        let content = mouse_area(
+            container(column![table_view, status_bar].spacing(0))
+                .width(Fill)
+                .height(Fill),
+        )
+        .on_move(Message::PointerMoved)
+        .on_press(Message::CloseCellMenu);
+
+        match &self.cell_menu {
+            Some(menu) => stack![content, menu.overlay()].into(),
+            None => content.into(),
+        }
     }
 }
 
