@@ -4,7 +4,7 @@ use iced::{Background, Border, Color, Element, Length, Padding, Point, Size};
 
 const MENU_WIDTH: f32 = 160.0;
 /// Height of the menu box; grows when items are added.
-const MENU_HEIGHT: f32 = 34.0;
+const MENU_HEIGHT: f32 = 60.0;
 /// Gap kept between the menu and the window edge.
 const EDGE_MARGIN: f32 = 4.0;
 
@@ -12,15 +12,15 @@ const EDGE_MARGIN: f32 = 4.0;
 pub struct CellMenu {
     /// Top-left corner of the menu, in window coordinates.
     position: Point,
-    /// The cell's clipboard text; None renders Copy disabled — the cell
-    /// has nothing real to put on the clipboard.
-    copy_value: Option<String>,
+    /// The cell's text value; None renders Copy and Details disabled —
+    /// the cell has nothing real to show or put on the clipboard.
+    value: Option<String>,
 }
 
 impl CellMenu {
     /// Open at the pointer, shifted when needed so the menu stays inside
     /// the window instead of clipping at the right/bottom edges.
-    pub fn open(pointer: Point, copy_value: Option<String>, window: Size) -> Self {
+    pub fn open(pointer: Point, value: Option<String>, window: Size) -> Self {
         let position = Point::new(
             pointer
                 .x
@@ -31,19 +31,17 @@ impl CellMenu {
                 .min(window.height - MENU_HEIGHT - EDGE_MARGIN)
                 .max(0.0),
         );
-        Self {
-            position,
-            copy_value,
-        }
+        Self { position, value }
     }
 
     /// The menu as a full-window layer to put on top of the table.
     /// Everything outside the menu box lets events fall through, so a
     /// click elsewhere reaches the dismiss handler underneath.
     pub fn overlay(&self) -> Element<'static, Message> {
-        let copy = menu_item("Copy", self.copy_value.clone().map(Message::CopyCell));
+        let copy = menu_item("Copy", self.value.clone().map(Message::CopyCell));
+        let details = menu_item("Details…", self.value.clone().map(Message::OpenDetail));
 
-        let menu_box = container(column![copy])
+        let menu_box = container(column![copy, details])
             .width(Length::Fixed(MENU_WIDTH))
             .padding(2)
             .style(|_theme| container::Style {

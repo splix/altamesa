@@ -1,5 +1,6 @@
 mod avro_source;
 mod cell;
+mod cell_detail;
 mod cell_menu;
 mod columns;
 mod csv_source;
@@ -10,6 +11,7 @@ mod virtual_table;
 
 use avro_source::AvroDataSource;
 use cell::Row;
+use cell_detail::CellDetail;
 use cell_menu::CellMenu;
 use columns::{Columns, SAMPLE_ROWS};
 use csv_source::CsvDataSource;
@@ -19,6 +21,7 @@ use iced::widget::scrollable::Viewport;
 use iced::widget::{center, column, container, mouse_area, stack, text};
 use iced::{window, Element, Fill, Point, Size, Subscription, Task, Theme};
 use parquet_source::ParquetDataSource;
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,7 +31,9 @@ fn main() -> iced::Result {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    iced::application(App::boot, App::update, App::view)
+    // A daemon, not an application: cell detail views open as extra
+    // windows, which the single-window application runtime cannot do
+    iced::daemon(App::boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
@@ -69,7 +74,7 @@ pub struct LoadOutcome {
 pub enum Message {
     /// Scrollable viewport changed (for both horizontal and vertical scrolling)
     ScrollTo(Viewport),
-    WindowResized(Size),
+    WindowResized(window::Id, Size),
     ArrowUp,
     ArrowDown,
     PageUp,
@@ -84,6 +89,10 @@ pub enum Message {
     ColumnResizeEnd,
     /// Cursor moved; keeps the position the cell menu opens at.
     PointerMoved(Point),
+    /// Open a detail window for a cell's text value.
+    OpenDetail(String),
+    /// A window was closed; the main window closing exits the app.
+    WindowClosed(window::Id),
     /// Right-click on a cell. The payload is the cell's clipboard text,
     /// None when the cell has nothing to copy.
     OpenCellMenu(Option<String>),
@@ -97,6 +106,9 @@ pub enum Message {
 
 struct App {
     file_name: String,
+    main_window: window::Id,
+    /// Open detail windows, one per inspected cell value.
+    details: HashMap<window::Id, CellDetail>,
     /// Shared with the load worker. The UI thread only ever try-locks it,
     /// so a slow load (e.g. from a remote file) can never freeze rendering.
     data_source: Option<Arc<Mutex<Box<dyn TableData>>>>,
@@ -129,13 +141,18 @@ impl App {
     fn boot() -> (Self, Task<Message>) {
         let args: Vec<String> = env::args().collect();
 
+        // The daemon starts windowless; the main window opens here
+        let (main_window, open_main) = window::open(window::Settings::default());
+        let open_main = open_main.map(|_| Message::NoOp);
+
         if args.len() < 2 {
             return (
                 Self::empty(
+                    main_window,
                     String::new(),
                     Some("Usage: mesalta <file.csv|file.avro|file.parquet>".to_string()),
                 ),
-                Task::none(),
+                open_main,
             );
         }
 
@@ -161,7 +178,7 @@ impl App {
 
         match result {
             Ok(data_source) => {
-                let mut app = Self::empty(file_name, None);
+                let mut app = Self::empty(main_window, file_name, None);
                 app.headers = data_source.headers().to_vec();
                 // Every source preloads a sample at open; it doubles as the
                 // content to estimate column widths from
@@ -172,18 +189,20 @@ impl App {
                 app.total_rows = data_source.known_row_count();
                 app.is_eof = data_source.is_eof();
                 app.data_source = Some(Arc::new(Mutex::new(data_source)));
-                (app, Task::none())
+                (app, open_main)
             }
             Err(e) => (
-                Self::empty(file_name, Some(format!("Failed to load file: {}", e))),
-                Task::none(),
+                Self::empty(main_window, file_name, Some(format!("Failed to load file: {}", e))),
+                open_main,
             ),
         }
     }
 
-    fn empty(file_name: String, error: Option<String>) -> Self {
+    fn empty(main_window: window::Id, file_name: String, error: Option<String>) -> Self {
         Self {
             file_name,
+            main_window,
+            details: HashMap::new(),
             data_source: None,
             headers: Vec::new(),
             columns: Columns::new(Vec::new()),
@@ -201,7 +220,10 @@ impl App {
         }
     }
 
-    fn title(&self) -> String {
+    fn title(&self, window: window::Id) -> String {
+        if self.details.contains_key(&window) {
+            return format!("Cell Value - {}", self.file_name);
+        }
         if self.file_name.is_empty() {
             "Mesalta".to_string()
         } else {
@@ -221,11 +243,15 @@ impl App {
                     up_to: new_offset + visible_count + 10,
                 })
             }
-            Message::WindowResized(size) => {
-                self.viewport_height = size.height;
-                self.viewport_width = size.width;
-                // Account for container padding (10px on each side)
-                self.columns.resize((size.width - 20.0).max(0.0));
+            Message::WindowResized(window, size) => {
+                // Detail windows lay themselves out; only the main window
+                // drives the table layout
+                if window == self.main_window {
+                    self.viewport_height = size.height;
+                    self.viewport_width = size.width;
+                    // Account for container padding (10px on each side)
+                    self.columns.resize((size.width - 20.0).max(0.0));
+                }
                 Task::none()
             }
             Message::ArrowUp => self.scroll_by(-1, visible_count),
@@ -281,6 +307,25 @@ impl App {
                 self.cell_menu = None;
                 iced::clipboard::write(value)
             }
+            Message::OpenDetail(value) => {
+                self.cell_menu = None;
+                let (window, open) = window::open(window::Settings {
+                    size: Size::new(520.0, 420.0),
+                    ..window::Settings::default()
+                });
+                self.details.insert(window, CellDetail::new(value));
+                open.map(|_| Message::NoOp)
+            }
+            Message::WindowClosed(window) => {
+                if window == self.main_window {
+                    // A daemon outlives its windows; closing the main
+                    // window is the user quitting the app
+                    iced::exit()
+                } else {
+                    self.details.remove(&window);
+                    Task::none()
+                }
+            }
             Message::Loaded(outcome) => {
                 self.loading = false;
                 self.total_rows = outcome.total_rows;
@@ -335,7 +380,7 @@ impl App {
         })
     }
 
-    fn theme(&self) -> Theme {
+    fn theme(&self, _window: window::Id) -> Theme {
         Theme::Dark
     }
 
@@ -357,12 +402,17 @@ impl App {
         }).map(|opt| opt.unwrap_or(Message::NoOp));
 
         let resize_sub = window::resize_events()
-            .map(|(_id, size)| Message::WindowResized(size));
+            .map(|(window, size)| Message::WindowResized(window, size));
+        let close_sub = window::close_events().map(Message::WindowClosed);
 
-        Subscription::batch([keyboard_sub, resize_sub])
+        Subscription::batch([keyboard_sub, resize_sub, close_sub])
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if let Some(detail) = self.details.get(&window) {
+            return detail.view();
+        }
+
         if let Some(error) = &self.error {
             return center(
                 column![text("Error").size(24), text(error)]
