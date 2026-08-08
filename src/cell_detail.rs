@@ -1,60 +1,478 @@
-use crate::Message;
-use iced::widget::{button, column, container, row, scrollable, text};
+use crate::cell::CellValue;
+use crate::data_source::CellContent;
+use crate::virtual_scroll::VirtualScroll;
+use crate::{hex_dump, Message};
 use iced::alignment::Horizontal;
-use iced::{Background, Border, Color, Element, Fill, Theme};
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::text::{LineHeight, Wrapping};
+use iced::widget::{button, column, container, scrollable, text, Row};
+use iced::{window, Background, Border, Color, Element, Fill, Font, Length, Task, Theme};
+use std::sync::Arc;
+
+/// Height one dump line is laid out at. Set on the text itself as well, so
+/// the scroll strip and the lines it scrolls always agree.
+const LINE_HEIGHT: f32 = 17.0;
+
+/// Pane height assumed until the scrollable reports its own. Generous on
+/// purpose: rendering lines nobody looks at costs a string, while rendering
+/// too few leaves a gap under the dump.
+const ASSUMED_PANE_HEIGHT: f32 = 1200.0;
+
+/// Lines rendered past the viewport, so a scroll step never shows a gap
+/// before the next frame arrives.
+const LINE_BUFFER: usize = 4;
+
+/// Cap on what the Copy button puts on the clipboard. The pane itself shows
+/// everything it holds — but a clipboard is no place for a gigabyte.
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+
+/// A projection of the cell value; one tab each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailTab {
+    /// The value as the table renders it, over as many lines as it takes.
+    Text,
+    /// Offset / hex / ASCII dump of the value's bytes.
+    Hex,
+}
+
+/// Something that happened in a detail window.
+///
+/// One message type for the whole window, so the app routes by window id in
+/// a single place however many tabs and controls land here later.
+#[derive(Debug, Clone)]
+pub enum DetailMessage {
+    SelectTab(DetailTab),
+    /// Content read from the file arrived; None when it could not be read.
+    Loaded(Option<Arc<CellContent>>),
+    /// The dump scrolled. `pane_height` comes from the scrollable itself,
+    /// which is the only thing that knows how tall the dump area really is.
+    Scrolled { offset: f32, pane_height: f32 },
+    Copy,
+}
+
+/// The value's bytes, or why they are not here.
+enum Dump {
+    /// Held as bytes, not as dump text: the text is four times the size, and
+    /// only the handful of lines on screen are ever rendered.
+    Ready(Arc<CellContent>),
+    /// Content the row cache kept only the size of, being read from the file.
+    Loading,
+    /// The source could not produce the bytes.
+    Unavailable,
+}
 
 /// Detail window for a single cell value.
 ///
-/// Built as a tabbed view even though only the full-text tab exists today:
-/// more projections of the same value (hex dump, parsed JSON, …) are
-/// expected to land as sibling tabs.
+/// More projections of the same value (parsed JSON, decoded timestamps, …)
+/// are expected to land as sibling tabs.
 pub struct CellDetail {
-    value: String,
+    /// None for binary values: hex digits are not a text rendering of a
+    /// blob, so those windows show the byte view alone.
+    text: Option<String>,
+    dump: Dump,
+    tab: DetailTab,
+    /// First dump line on screen. The pane renders from here, so a value of
+    /// any size costs the same to show.
+    first_line: usize,
+    /// Height of the dump area, which is how many lines that is.
+    pane_height: f32,
 }
 
 impl CellDetail {
-    pub fn new(value: String) -> Self {
-        Self { value }
+    pub fn new(value: &CellValue) -> Self {
+        let text = value.as_text();
+        Self {
+            // Binary opens on the only tab it has
+            tab: if text.is_some() {
+                DetailTab::Text
+            } else {
+                DetailTab::Hex
+            },
+            text,
+            dump: if value.needs_full_read() {
+                Dump::Loading
+            } else {
+                Dump::Ready(Arc::new(CellContent::capped(value.raw_bytes().into_owned())))
+            },
+            first_line: 0,
+            pane_height: ASSUMED_PANE_HEIGHT,
+        }
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
-        let tabs = row![active_tab("Text")].spacing(2);
+    pub fn update(&mut self, message: DetailMessage) -> Task<Message> {
+        match message {
+            DetailMessage::SelectTab(tab) => self.tab = tab,
+            DetailMessage::Loaded(content) => {
+                self.dump = match content {
+                    Some(content) => Dump::Ready(content),
+                    None => Dump::Unavailable,
+                }
+            }
+            DetailMessage::Scrolled {
+                offset,
+                pane_height,
+            } => {
+                self.pane_height = pane_height;
+                if let Dump::Ready(content) = &self.dump {
+                    self.first_line = self.scroll(content.bytes.len()).row_at(offset.max(0.0) as f64);
+                }
+            }
+            DetailMessage::Copy => {
+                if let Some(text) = self.clipboard_text() {
+                    return iced::clipboard::write(text);
+                }
+            }
+        }
+        Task::none()
+    }
 
-        // Wrapped multiline text with a scrollbar: the whole point of the
-        // window is values far longer than a table cell
-        let value_area = scrollable(
-            container(text(&self.value).size(14))
+    /// What the visible tab puts on the clipboard, built only when asked:
+    /// rendering a whole dump on every frame would undo the point of
+    /// rendering the pane line by line.
+    fn clipboard_text(&self) -> Option<String> {
+        match (self.tab, &self.dump) {
+            (DetailTab::Text, _) => self.text.clone(),
+            (DetailTab::Hex, Dump::Ready(content)) => {
+                Some(hex_dump::dump(&content.bytes, MAX_CLIPBOARD_BYTES))
+            }
+            (DetailTab::Hex, _) => None,
+        }
+    }
+
+    /// `window` is the detail window's own id, which its controls send back
+    /// so the app knows which of several open windows the event came from.
+    pub fn view(&self, window: window::Id) -> Element<'_, Message> {
+        let mut tabs = Row::new().spacing(2);
+        if self.text.is_some() {
+            tabs = tabs.push(self.tab_button("Text", DetailTab::Text, window));
+        }
+        tabs = tabs.push(self.tab_button("Hex", DetailTab::Hex, window));
+
+        let mut copy = button(text("Copy").size(13)).padding([6, 16]);
+        // Copies the tab being looked at, so what lands on the clipboard is
+        // what the window shows
+        if self.can_copy() {
+            copy = copy.on_press(Message::Detail(window, DetailMessage::Copy));
+        }
+
+        let actions = container(copy)
+            .width(Fill)
+            .align_x(Horizontal::Right)
+            .padding(8);
+
+        let pane = match self.tab {
+            DetailTab::Text => self.text_pane(),
+            DetailTab::Hex => self.hex_pane(window),
+        };
+
+        let mut content = column![container(tabs).padding([6, 8])];
+        if let Some(notice) = self.truncation_notice() {
+            content = content.push(notice);
+        }
+
+        content.push(pane).push(actions).into()
+    }
+
+    /// Says so when the file holds more than the window does, rather than
+    /// letting the dump end without explanation.
+    fn truncation_notice(&self) -> Option<Element<'_, Message>> {
+        let Dump::Ready(content) = &self.dump else {
+            return None;
+        };
+        if !content.is_truncated() {
+            return None;
+        }
+
+        let message = format!(
+            "Showing the first {} of {} — this value is larger than the viewer will hold.",
+            human_size(content.bytes.len()),
+            human_size(content.total_len),
+        );
+        Some(
+            container(text(message).size(12).color(Color::from_rgb(0.98, 0.83, 0.45)))
+                .width(Fill)
+                .padding([6, 10])
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.24, 0.20, 0.12))),
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    /// The whole value as wrapped text — the reason the window exists for
+    /// values far longer than a table cell.
+    fn text_pane(&self) -> Element<'_, Message> {
+        scrollable(
+            container(text(self.text.as_deref().unwrap_or_default()).size(14))
                 .width(Fill)
                 .padding(10),
         )
-        .height(Fill);
+        .height(Fill)
+        .into()
+    }
 
-        let actions = container(
-            button(text("Copy").size(13))
-                .on_press(Message::CopyCell(self.value.clone()))
-                .padding([6, 16]),
+    /// The dump, rendered a screenful at a time against a scroll strip sized
+    /// for the whole value, so a gigabyte scrolls as cheaply as a kilobyte.
+    fn hex_pane(&self, window: window::Id) -> Element<'_, Message> {
+        let content = match &self.dump {
+            Dump::Ready(content) => content,
+            Dump::Loading => return status("Reading the value from the file…"),
+            Dump::Unavailable => return status("This value could not be read."),
+        };
+        let bytes = &content.bytes;
+
+        let scroll = self.scroll(bytes.len());
+        let total_lines = hex_dump::line_count(bytes.len());
+        let first_line = self.first_line.min(total_lines.saturating_sub(1));
+        let rendered = self.visible_lines().min(total_lines - first_line.min(total_lines));
+
+        let dump = container(
+            text(hex_dump::lines(bytes, first_line, rendered))
+                .font(Font::MONOSPACE)
+                .size(13)
+                // Wrapping would fold a dump line in half and destroy the
+                // column alignment that makes it readable
+                .wrapping(Wrapping::None)
+                .line_height(LineHeight::Absolute(LINE_HEIGHT.into())),
         )
-        .width(Fill)
-        .align_x(Horizontal::Right)
-        .padding(8);
+        .padding([0, 10]);
 
-        column![container(tabs).padding([6, 8]), value_area, actions].into()
+        let lines = column![
+            spacer(scroll.offset_of(first_line)),
+            dump,
+            spacer(scroll.space_after(first_line, rendered)),
+        ]
+        .height(Length::Fixed(scroll.content_height(first_line, rendered)));
+
+        scrollable(lines)
+            // A dump line is wider than the window, so it scrolls sideways
+            // rather than being rewrapped
+            .direction(Direction::Both {
+                vertical: Scrollbar::default(),
+                horizontal: Scrollbar::default(),
+            })
+            .on_scroll(move |viewport| {
+                Message::Detail(
+                    window,
+                    DetailMessage::Scrolled {
+                        offset: viewport.absolute_offset().y,
+                        // The scrollable knows the height the layout gave it;
+                        // deriving it from the window would mean guessing at
+                        // the tab bar, the actions row and the padding
+                        pane_height: viewport.bounds().height,
+                    },
+                )
+            })
+            .height(Fill)
+            .into()
+    }
+
+    fn scroll(&self, len: usize) -> VirtualScroll {
+        VirtualScroll::new(LINE_HEIGHT, hex_dump::line_count(len))
+    }
+
+    fn visible_lines(&self) -> usize {
+        ((self.pane_height / LINE_HEIGHT).ceil() as usize).max(1) + LINE_BUFFER
+    }
+
+    fn can_copy(&self) -> bool {
+        match (self.tab, &self.dump) {
+            (DetailTab::Text, _) => self.text.is_some(),
+            (DetailTab::Hex, Dump::Ready(_)) => true,
+            (DetailTab::Hex, _) => false,
+        }
+    }
+
+    fn tab_button(
+        &self,
+        label: &'static str,
+        tab: DetailTab,
+        window: window::Id,
+    ) -> Element<'_, Message> {
+        let selected = self.tab == tab;
+        button(text(label).size(13))
+            .padding([4, 12])
+            .on_press(Message::Detail(window, DetailMessage::SelectTab(tab)))
+            .style(move |_theme: &Theme, status| tab_style(selected, status))
+            .into()
     }
 }
 
-/// The currently selected tab. Becomes a real button when a second tab
-/// gives it something to switch from.
-fn active_tab(label: &'static str) -> Element<'static, Message> {
-    container(text(label).size(13))
-        .padding([4, 12])
-        .style(|_theme: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.25, 0.27, 0.33))),
-            border: Border {
-                radius: 4.0.into(),
-                ..Default::default()
-            },
-            text_color: Some(Color::from_rgb(0.95, 0.95, 0.97)),
-            ..Default::default()
-        })
+/// A byte count in the largest unit that keeps it short.
+fn human_size(bytes: usize) -> String {
+    const UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[0])
+    } else {
+        format!("{:.1} {}", size, UNITS[unit])
+    }
+}
+
+/// Empty space standing in for the dump lines above and below the viewport.
+fn spacer(height: f32) -> Element<'static, Message> {
+    container(text("")).height(Length::Fixed(height)).into()
+}
+
+/// A line about the dump rather than the dump itself.
+fn status(message: &str) -> Element<'_, Message> {
+    container(text(message).size(13).color(Color::from_rgb(0.65, 0.65, 0.70)))
+        .padding(10)
         .into()
+}
+
+fn tab_style(selected: bool, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+
+    let background = if selected {
+        Some(Color::from_rgb(0.25, 0.27, 0.33))
+    } else if hovered {
+        Some(Color::from_rgb(0.20, 0.21, 0.26))
+    } else {
+        None
+    };
+
+    button::Style {
+        background: background.map(Background::Color),
+        text_color: if selected {
+            Color::from_rgb(0.95, 0.95, 0.97)
+        } else {
+            Color::from_rgb(0.70, 0.70, 0.75)
+        },
+        border: Border {
+            radius: 4.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell::CellBytes;
+    use crate::data_source::MAX_CELL_BYTES;
+
+    fn detail(value: CellValue) -> CellDetail {
+        CellDetail::new(&value)
+    }
+
+    fn loaded(bytes: Vec<u8>) -> DetailMessage {
+        DetailMessage::Loaded(Some(Arc::new(CellContent::capped(bytes))))
+    }
+
+    #[test]
+    fn test_text_value_opens_on_the_text_tab() {
+        let detail = detail(CellValue::from("value"));
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(detail.clipboard_text(), Some("value".to_string()));
+    }
+
+    #[test]
+    fn test_binary_value_has_only_the_hex_tab() {
+        let detail = detail(CellValue::from(&[0x01u8, 0xab][..]));
+        assert_eq!(detail.tab, DetailTab::Hex);
+        assert_eq!(detail.text, None);
+        assert!(detail.clipboard_text().unwrap().contains("01 ab "));
+    }
+
+    #[test]
+    fn test_number_dumps_big_endian_at_its_own_width() {
+        // A number opens on its text tab; the dump is the other one
+        let mut detail = detail(CellValue::from(1i32));
+        let _ = detail.update(DetailMessage::SelectTab(DetailTab::Hex));
+
+        let dump = detail.clipboard_text().unwrap();
+        assert!(dump.starts_with("00000000  00 00 00 01 "), "{}", dump);
+    }
+
+    #[test]
+    fn test_large_binary_waits_for_the_file() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(64)));
+        assert!(matches!(detail.dump, Dump::Loading));
+        // Nothing to copy until the bytes arrive
+        assert!(!detail.can_copy());
+
+        let _ = detail.update(loaded(vec![0xff; 3]));
+        assert!(detail.can_copy());
+        assert!(detail.clipboard_text().unwrap().contains("ff ff ff "));
+    }
+
+    #[test]
+    fn test_unreadable_value_says_so() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(64)));
+        let _ = detail.update(DetailMessage::Loaded(None));
+        assert!(matches!(detail.dump, Dump::Unavailable));
+        assert!(!detail.can_copy());
+    }
+
+    #[test]
+    fn test_a_whole_value_gets_no_truncation_notice() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(3)));
+        let _ = detail.update(loaded(vec![0u8; 3]));
+        assert!(detail.truncation_notice().is_none());
+    }
+
+    #[test]
+    fn test_a_capped_value_says_what_was_left_out() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        // Standing in for a value past the cap, which no test should allocate
+        let _ = detail.update(DetailMessage::Loaded(Some(Arc::new(CellContent {
+            bytes: vec![0u8; MAX_CELL_BYTES / 1024],
+            total_len: MAX_CELL_BYTES * 3,
+        }))));
+
+        assert!(detail.truncation_notice().is_some());
+    }
+
+    #[test]
+    fn test_clipboard_stops_at_the_cap() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        let _ = detail.update(loaded(vec![0u8; MAX_CLIPBOARD_BYTES + 1]));
+
+        let copied = detail.clipboard_text().unwrap();
+        assert_eq!(copied.lines().last(), Some("… 1 more bytes not shown"));
+    }
+
+    #[test]
+    fn test_scrolling_moves_the_rendered_window() {
+        // A blob far past what any screen could hold at once
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        let _ = detail.update(loaded(vec![0u8; 1_000_000]));
+
+        let target = 30_000;
+        let offset = detail.scroll(1_000_000).offset_of(target);
+        let _ = detail.update(DetailMessage::Scrolled {
+            offset,
+            pane_height: 400.0,
+        });
+
+        // Lands within the strip's own precision, which is exact here
+        assert_eq!(detail.first_line, target);
+    }
+
+    #[test]
+    fn test_the_pane_reports_its_own_height() {
+        let mut detail = detail(CellValue::from("value"));
+        let _ = detail.update(DetailMessage::Scrolled {
+            offset: 0.0,
+            pane_height: 1.5 * ASSUMED_PANE_HEIGHT,
+        });
+        // Taller than what was assumed at open, so more lines are rendered
+        assert!(detail.visible_lines() > (ASSUMED_PANE_HEIGHT / LINE_HEIGHT) as usize);
+    }
+
+    #[test]
+    fn test_human_size_reads_in_the_right_unit() {
+        assert_eq!(human_size(512), "512 bytes");
+        assert_eq!(human_size(2048), "2.0 KiB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(human_size(MAX_CELL_BYTES), "1.0 GiB");
+    }
 }

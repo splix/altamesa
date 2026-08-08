@@ -1,3 +1,4 @@
+use crate::cell::CellRef;
 use crate::Message;
 use iced::widget::{button, column, container, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Point, Size};
@@ -12,15 +13,15 @@ const EDGE_MARGIN: f32 = 4.0;
 pub struct CellMenu {
     /// Top-left corner of the menu, in window coordinates.
     position: Point,
-    /// The cell's text value; None renders Copy and Details disabled —
-    /// the cell has nothing real to show or put on the clipboard.
-    value: Option<String>,
+    /// The cell acted on; None renders Copy and Details disabled — the cell
+    /// has nothing real to show or put on the clipboard.
+    cell: Option<CellRef>,
 }
 
 impl CellMenu {
     /// Open at the pointer, shifted when needed so the menu stays inside
     /// the window instead of clipping at the right/bottom edges.
-    pub fn open(pointer: Point, value: Option<String>, window: Size) -> Self {
+    pub fn open(pointer: Point, cell: Option<CellRef>, window: Size) -> Self {
         let position = Point::new(
             pointer
                 .x
@@ -31,15 +32,23 @@ impl CellMenu {
                 .min(window.height - MENU_HEIGHT - EDGE_MARGIN)
                 .max(0.0),
         );
-        Self { position, value }
+        Self { position, cell }
     }
 
     /// The menu as a full-window layer to put on top of the table.
     /// Everything outside the menu box lets events fall through, so a
     /// click elsewhere reaches the dismiss handler underneath.
     pub fn overlay(&self) -> Element<'static, Message> {
-        let copy = menu_item("Copy", self.value.clone().map(Message::CopyCell));
-        let details = menu_item("Details…", self.value.clone().map(Message::OpenDetail));
+        // Copy takes what is in memory, so a blob the cache kept only the
+        // size of has nothing to give — Details reads it from the file
+        let copy = menu_item(
+            "Copy",
+            self.cell
+                .as_ref()
+                .and_then(|cell| cell.value.clipboard_text())
+                .map(Message::CopyCell),
+        );
+        let details = menu_item("Details…", self.cell.clone().map(Message::OpenDetail));
 
         let menu_box = container(column![copy, details])
             .width(Length::Fixed(MENU_WIDTH))

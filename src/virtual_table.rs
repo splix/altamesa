@@ -1,4 +1,5 @@
-use crate::cell::{CellBytes, CellValue};
+use crate::cell::{CellBytes, CellRef, CellValue};
+use crate::virtual_scroll::VirtualScroll;
 use crate::data_source::TableData;
 use crate::{ColumnResizeState, Message};
 use iced::mouse::Cursor;
@@ -14,32 +15,9 @@ const HEADER_HEIGHT: f32 = 28.0;
 const VISIBLE_BUFFER: usize = 5; // Extra rows to render above/below viewport
 const RESIZE_HANDLE_WIDTH: f32 = 8.0; // Width of the resize hit area
 
-/// Iced layout runs on f32, which keeps sub-pixel precision only up to
-/// 2^23 (~8.4M px, ~350k rows); beyond that scroll offsets would quantize
-/// and wheel steps stop registering. Larger tables therefore compress the
-/// scroll strip to this height and map scrollbar position to rows
-/// proportionally, computed in f64 which stays exact for any realistic
-/// row count.
-const MAX_VIRTUAL_HEIGHT: f64 = 8_388_608.0;
-
-/// Real content pixels per virtual scroll pixel (1.0 for small tables).
-fn compression_ratio(total_rows: usize) -> f64 {
-    let content_height = total_rows as f64 * ROW_HEIGHT as f64;
-    (content_height / MAX_VIRTUAL_HEIGHT).max(1.0)
-}
-
-/// Height of the virtual scroll strip for the whole table.
-fn virtual_height(total_rows: usize) -> f32 {
-    (total_rows as f64 * ROW_HEIGHT as f64 / compression_ratio(total_rows)) as f32
-}
-
-/// Virtual y position of a row's top edge.
-fn row_to_virtual_y(row: usize, total_rows: usize) -> f32 {
-    (row as f64 * ROW_HEIGHT as f64 / compression_ratio(total_rows)) as f32
-}
-
-fn virtual_y_to_row(y: f64, total_rows: usize) -> usize {
-    (y * compression_ratio(total_rows) / ROW_HEIGHT as f64).floor() as usize
+/// The table's scroll strip: one row per table row.
+fn scroll(total_rows: usize) -> VirtualScroll {
+    VirtualScroll::new(ROW_HEIGHT, total_rows)
 }
 
 /// Calculates the number of visible rows based on viewport height
@@ -64,7 +42,7 @@ pub fn view(
 
     // Calculate total content height for virtual scrolling (data rows only)
     let data_area_height = viewport_height - HEADER_HEIGHT - 20.0; // subtract header and padding
-    let total_content_height = virtual_height(total_rows);
+    let total_content_height = scroll(total_rows).height();
 
     // Build header row with resize handles
     let header_row = build_header_row(headers, column_widths, resize_state);
@@ -78,7 +56,7 @@ pub fn view(
     let data_rows = build_data_rows(rows, start_row, end_row, column_widths);
 
     // Add top padding to position rows correctly based on scroll offset
-    let top_padding = row_to_virtual_y(scroll_offset, total_rows);
+    let top_padding = scroll(total_rows).offset_of(scroll_offset);
 
     // Create a spacer for the content above visible rows
     let top_spacer = container(text(""))
@@ -129,7 +107,7 @@ pub fn view(
 /// Converts a scroll viewport to a row offset
 pub fn viewport_to_row_offset(viewport: &Viewport, total_rows: usize) -> usize {
     let y_offset = viewport.absolute_offset().y.max(0.0) as f64;
-    virtual_y_to_row(y_offset, total_rows)
+    scroll(total_rows).row_at(y_offset)
 }
 
 fn build_header_row(
@@ -310,18 +288,18 @@ fn build_data_rows(
             .and_then(|source| source.get_row(row_idx))
             .map(|row| row.as_slice())
             .unwrap_or(&pending_row);
-        rows_vec.push(build_data_row(row_data, column_widths, row_idx % 2 == 0));
+        rows_vec.push(build_data_row(row_idx, row_data, column_widths));
     }
 
     Column::from_vec(rows_vec).spacing(0).into()
 }
 
 fn build_data_row(
+    row_index: usize,
     row_data: &[CellValue],
     column_widths: &[f32],
-    is_even: bool,
 ) -> Element<'static, Message> {
-    let bg_color = if is_even {
+    let bg_color = if row_index.is_multiple_of(2) {
         Color::from_rgb(0.12, 0.12, 0.14)
     } else {
         Color::from_rgb(0.15, 0.15, 0.17)
@@ -370,17 +348,20 @@ fn build_data_row(
                     },
                     ..Default::default()
                 });
-            let value = cell_value.clipboard_text();
+            // Cells with no value (empty, or still loading) offer no actions
+            let cell_ref = cell_value.is_inspectable().then(|| CellRef {
+                row: row_index,
+                column: i,
+                value: cell_value.clone(),
+            });
             // A left press here is consumed by the double-click detector, so
             // the dismiss handler behind the table never sees it — the cell
             // has to close the menu itself
             let mut area = mouse_area(cell)
                 .on_press(Message::CloseCellMenu)
-                .on_right_press(Message::OpenCellMenu(value.clone()));
-            // Cells with nothing to show (empty, still loading, size-only
-            // binary) open no detail window, same as the disabled menu item
-            if let Some(value) = value {
-                area = area.on_double_click(Message::OpenDetail(value));
+                .on_right_press(Message::OpenCellMenu(cell_ref.clone()));
+            if let Some(cell_ref) = cell_ref {
+                area = area.on_double_click(Message::OpenDetail(cell_ref));
             }
             area.into()
         })
@@ -431,54 +412,4 @@ pub fn status_bar(
         })
         .width(Fill)
         .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_small_table_maps_one_to_one() {
-        // Below the compression threshold the math must match plain
-        // row-times-height pixels exactly
-        assert_eq!(compression_ratio(1_000), 1.0);
-        assert_eq!(virtual_height(1_000), 24_000.0);
-        assert_eq!(row_to_virtual_y(500, 1_000), 12_000.0);
-        assert_eq!(virtual_y_to_row(12_000.0, 1_000), 500);
-    }
-
-    #[test]
-    fn test_large_table_compresses() {
-        let total = 100_000_000;
-        assert!(compression_ratio(total) > 1.0);
-        assert!(virtual_height(total) <= MAX_VIRTUAL_HEIGHT as f32);
-    }
-
-    #[test]
-    fn test_large_table_round_trip() {
-        let total = 100_000_000;
-        // One virtual pixel covers this many rows; mapping cannot be more
-        // precise than that
-        let rows_per_pixel = (compression_ratio(total) / ROW_HEIGHT as f64).ceil() as usize;
-
-        for row in [0usize, 1_000, 16_777_216, 50_000_000, total - 1] {
-            let y = row_to_virtual_y(row, total);
-            let back = virtual_y_to_row(y as f64, total);
-            assert!(
-                back.abs_diff(row) <= rows_per_pixel,
-                "row {} mapped to {} (allowed error {})",
-                row,
-                back,
-                rows_per_pixel
-            );
-        }
-    }
-
-    #[test]
-    fn test_scroll_to_bottom_reaches_last_rows() {
-        let total = 100_000_000;
-        let bottom = virtual_height(total) as f64;
-        let row = virtual_y_to_row(bottom, total);
-        assert!(row >= total - 1);
-    }
 }

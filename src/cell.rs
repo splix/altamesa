@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 /// Byte arrays up to this length render as hex, so standard fixed-size
@@ -32,17 +33,66 @@ pub enum CellValue {
 
 /// Numeric cell payload.
 ///
-/// The machine type a value was read as is preserved, because widening
-/// changes the rendered text: `0.1f32` printed through f64 becomes
-/// `0.10000000149011612`.
+/// The type a value was read as is preserved, because widening changes what
+/// the value looks like: `0.1f32` printed through f64 becomes
+/// `0.10000000149011612`, and a four-byte INT32 must not appear as eight
+/// bytes in a byte view.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Number {
-    Int(i64),
+    /// Signed integer, carried in an i64 whatever width the source declared.
+    Int { value: i64, width: IntWidth },
     /// Unsigned kept apart from [`Number::Int`]: the upper half of the u64
     /// range does not fit i64.
-    UInt(u64),
+    UInt { value: u64, width: IntWidth },
     Float32(f32),
     Float64(f64),
+}
+
+/// The width the source declares an integer at.
+///
+/// Kept because a byte view has to show the value as its own type: a Parquet
+/// INT32 is four bytes even though every integer column arrives here widened
+/// to i64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntWidth {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+impl IntWidth {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::Bits8 => 1,
+            Self::Bits16 => 2,
+            Self::Bits32 => 4,
+            Self::Bits64 => 8,
+        }
+    }
+}
+
+impl Number {
+    /// The value at the width the source declared it, most significant byte
+    /// first — the order the number reads in, so its bytes line up with the
+    /// digits shown next to them.
+    ///
+    /// This is the value, not the file: Parquet stores its fixed-width
+    /// integers the other way round and Avro varint-encodes them, and
+    /// neither of those encodings is what this view is about.
+    fn to_be_bytes(self) -> Vec<u8> {
+        // The value arrives widened to 64 bits; its own width is the tail of
+        // that, big end first
+        fn narrow(bytes: [u8; 8], width: IntWidth) -> Vec<u8> {
+            bytes[bytes.len() - width.bytes()..].to_vec()
+        }
+        match self {
+            Self::Int { value, width } => narrow(value.to_be_bytes(), width),
+            Self::UInt { value, width } => narrow(value.to_be_bytes(), width),
+            Self::Float32(value) => value.to_be_bytes().to_vec(),
+            Self::Float64(value) => value.to_be_bytes().to_vec(),
+        }
+    }
 }
 
 /// Binary cell payload: the content itself, or only its size when the
@@ -82,17 +132,83 @@ impl From<&[u8]> for CellBytes {
 }
 
 impl CellValue {
+    /// Whether the cell holds content that is here, now — enough to copy it
+    /// to the clipboard. False when there is no value at all, when it has not
+    /// loaded yet, or when only a binary value's size is known: copying the
+    /// size hint would put a string the file never had on the clipboard.
+    pub fn has_content(&self) -> bool {
+        !matches!(
+            self,
+            Self::Empty | Self::Pending | Self::Bytes(CellBytes::Size(_))
+        )
+    }
+
+    /// Whether a detail window can show this cell. Binary whose content the
+    /// cache dropped still qualifies — the window reads it from the file.
+    pub fn is_inspectable(&self) -> bool {
+        !matches!(self, Self::Empty | Self::Pending)
+    }
+
+    /// Whether the content lives only in the file, so a view that needs the
+    /// bytes has to go and read them.
+    pub fn needs_full_read(&self) -> bool {
+        matches!(self, Self::Bytes(CellBytes::Size(_)))
+    }
+
     /// The value as clipboard text, or None when there is nothing real to
-    /// copy: no value at all, a value that has not loaded yet, or binary
-    /// whose content was not retained (copying its size hint would put a
-    /// made-up string on the clipboard).
+    /// copy.
     pub fn clipboard_text(&self) -> Option<String> {
+        self.has_content().then(|| self.to_string())
+    }
+
+    /// The value as text, or None for binary: a blob has no text form, and
+    /// the hex digits a binary cell renders are a byte view already — one
+    /// the detail window shows properly.
+    pub fn as_text(&self) -> Option<String> {
         match self {
-            Self::Empty | Self::Pending => None,
-            Self::Bytes(CellBytes::Size(_)) => None,
+            Self::Bytes(_) => None,
             other => Some(other.to_string()),
         }
     }
+
+    /// The value's content as bytes, for views that inspect it byte by byte.
+    ///
+    /// Binary yields the bytes the file holds and numbers their machine
+    /// representation at their own width; anything the app carries as text
+    /// yields that text's UTF-8, which is what a CSV number really is.
+    pub fn raw_bytes(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::Bytes(CellBytes::Inline(bytes)) => Cow::Borrowed(bytes),
+            // Only the size survived the cache; the content has to be read
+            // from the file before there is anything to show
+            Self::Bytes(CellBytes::Size(_)) => Cow::Owned(Vec::new()),
+            Self::Number(number) => Cow::Owned(number.to_be_bytes()),
+            other => Cow::Owned(other.to_string().into_bytes()),
+        }
+    }
+}
+
+/// A row the file promises but cannot deliver.
+///
+/// Undecodable records keep their place rather than being dropped: row
+/// indexes are positions in the file, and a source that quietly skipped a
+/// record would shift every row below it — and then read the wrong one back
+/// when asked to go to the file for a cell's content.
+pub fn error_row(num_columns: usize) -> Row {
+    let mut row = vec![CellValue::Empty; num_columns];
+    if let Some(first) = row.first_mut() {
+        *first = "<decode error>".into();
+    }
+    row
+}
+
+/// A cell the user acted on: its value plus where it sits in the table, so a
+/// view can go back to the file for content the row cache did not keep.
+#[derive(Debug, Clone)]
+pub struct CellRef {
+    pub row: usize,
+    pub column: usize,
+    pub value: CellValue,
 }
 
 impl fmt::Display for CellValue {
@@ -109,8 +225,8 @@ impl fmt::Display for CellValue {
 impl fmt::Display for Number {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Int(value) => write!(f, "{}", value),
-            Self::UInt(value) => write!(f, "{}", value),
+            Self::Int { value, .. } => write!(f, "{}", value),
+            Self::UInt { value, .. } => write!(f, "{}", value),
             Self::Float32(value) => write!(f, "{}", value),
             Self::Float64(value) => write!(f, "{}", value),
         }
@@ -146,16 +262,41 @@ impl From<String> for CellValue {
     }
 }
 
-impl From<i64> for CellValue {
-    fn from(value: i64) -> Self {
-        Self::Number(Number::Int(value))
+impl CellValue {
+    /// A signed integer whose width the source states separately — Parquet
+    /// widens every integer column to i64 while its schema still says INT32.
+    pub fn int(value: i64, width: IntWidth) -> Self {
+        Self::Number(Number::Int { value, width })
+    }
+
+    /// An unsigned integer at a stated width, as [`CellValue::int`].
+    pub fn uint(value: u64, width: IntWidth) -> Self {
+        Self::Number(Number::UInt { value, width })
     }
 }
 
-impl From<u64> for CellValue {
-    fn from(value: u64) -> Self {
-        Self::Number(Number::UInt(value))
-    }
+/// Integers convert at the width of the type they come from, so a source
+/// that reads a value as `i32` records a four-byte value without saying so
+/// twice.
+macro_rules! int_from {
+    ($($type:ty => $constructor:ident($cast:ty), $width:expr;)*) => {
+        $(impl From<$type> for CellValue {
+            fn from(value: $type) -> Self {
+                Self::$constructor(value as $cast, $width)
+            }
+        })*
+    };
+}
+
+int_from! {
+    i8 => int(i64), IntWidth::Bits8;
+    i16 => int(i64), IntWidth::Bits16;
+    i32 => int(i64), IntWidth::Bits32;
+    i64 => int(i64), IntWidth::Bits64;
+    u8 => uint(u64), IntWidth::Bits8;
+    u16 => uint(u64), IntWidth::Bits16;
+    u32 => uint(u64), IntWidth::Bits32;
+    u64 => uint(u64), IntWidth::Bits64;
 }
 
 impl From<f32> for CellValue {
@@ -230,6 +371,30 @@ mod tests {
     }
 
     #[test]
+    fn test_binary_has_no_text_form() {
+        // Its hex digits are a byte view, not a text rendering
+        assert_eq!(CellValue::from(&[0x01u8, 0xab][..]).as_text(), None);
+        assert_eq!(CellValue::from("text").as_text(), Some("text".to_string()));
+        assert_eq!(CellValue::from(42i64).as_text(), Some("42".to_string()));
+    }
+
+    #[test]
+    fn test_size_only_binary_is_inspectable_but_not_copyable() {
+        // The detail window can read the content from the file; the
+        // clipboard has nothing to take until it does
+        let cell = CellValue::Bytes(CellBytes::Size(4096));
+        assert!(cell.is_inspectable());
+        assert!(cell.needs_full_read());
+        assert!(!cell.has_content());
+    }
+
+    #[test]
+    fn test_cells_without_a_value_are_not_inspectable() {
+        assert!(!CellValue::Empty.is_inspectable());
+        assert!(!CellValue::Pending.is_inspectable());
+    }
+
+    #[test]
     fn test_no_clipboard_text_without_content() {
         assert_eq!(CellValue::Empty.clipboard_text(), None);
         assert_eq!(CellValue::Pending.clipboard_text(), None);
@@ -238,6 +403,67 @@ mod tests {
             CellValue::Bytes(CellBytes::Size(4096)).clipboard_text(),
             None
         );
+    }
+
+    #[test]
+    fn test_raw_bytes_of_text_is_its_utf8() {
+        assert_eq!(CellValue::from("héllo").raw_bytes().as_ref(), "héllo".as_bytes());
+    }
+
+    #[test]
+    fn test_raw_bytes_of_number_are_big_endian() {
+        assert_eq!(
+            CellValue::from(123i64).raw_bytes().as_ref(),
+            &[0, 0, 0, 0, 0, 0, 0, 0x7b]
+        );
+    }
+
+    #[test]
+    fn test_raw_bytes_of_number_keep_its_declared_width() {
+        // An INT32 is four bytes, however wide the i64 carrying it is
+        assert_eq!(CellValue::from(123i32).raw_bytes().as_ref(), &[0, 0, 0, 0x7b]);
+        assert_eq!(CellValue::from(123i16).raw_bytes().as_ref(), &[0, 0x7b]);
+        assert_eq!(CellValue::from(123i8).raw_bytes().as_ref(), &[0x7b]);
+        assert_eq!(CellValue::from(u32::MAX).raw_bytes().as_ref(), &[0xff; 4]);
+    }
+
+    #[test]
+    fn test_raw_bytes_of_negative_number_are_two_complement_at_width() {
+        assert_eq!(CellValue::from(-2i32).raw_bytes().as_ref(), &[0xff, 0xff, 0xff, 0xfe]);
+    }
+
+    #[test]
+    fn test_raw_bytes_of_floats_are_ieee_754() {
+        assert_eq!(
+            CellValue::from(1.0f32).raw_bytes().as_ref(),
+            &[0x3f, 0x80, 0x00, 0x00]
+        );
+        assert_eq!(CellValue::from(1.0f64).raw_bytes().len(), 8);
+    }
+
+    #[test]
+    fn test_raw_bytes_of_a_csv_number_are_its_digits() {
+        // CSV holds numbers as text, and that text is what the file has
+        assert_eq!(CellValue::from("123").raw_bytes().as_ref(), b"123");
+    }
+
+    #[test]
+    fn test_raw_bytes_of_size_only_binary_are_empty() {
+        // The content was never kept; the detail view reads it from the file
+        assert!(CellValue::Bytes(CellBytes::Size(4096)).raw_bytes().is_empty());
+    }
+
+    #[test]
+    fn test_raw_bytes_of_binary_are_the_stored_bytes() {
+        // Not the hex text the cell renders — the bytes behind it
+        let cell = CellValue::from(&[0x01u8, 0xab][..]);
+        assert_eq!(cell.raw_bytes().as_ref(), &[0x01, 0xab]);
+    }
+
+    #[test]
+    fn test_raw_bytes_without_content_are_empty() {
+        assert!(CellValue::Empty.raw_bytes().is_empty());
+        assert!(CellValue::Pending.raw_bytes().is_empty());
     }
 
     #[test]

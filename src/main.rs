@@ -5,13 +5,15 @@ mod cell_menu;
 mod columns;
 mod csv_source;
 mod data_source;
+mod hex_dump;
 mod parquet_source;
 mod row_cache;
+mod virtual_scroll;
 mod virtual_table;
 
 use avro_source::AvroDataSource;
-use cell::Row;
-use cell_detail::CellDetail;
+use cell::{CellRef, Row};
+use cell_detail::{CellDetail, DetailMessage};
 use cell_menu::CellMenu;
 use columns::{Columns, SAMPLE_ROWS};
 use csv_source::CsvDataSource;
@@ -90,13 +92,15 @@ pub enum Message {
     ColumnResizeEnd,
     /// Cursor moved; keeps the position the cell menu opens at.
     PointerMoved(Point),
-    /// Open a detail window for a cell's text value.
-    OpenDetail(String),
+    /// Open a detail window for a cell.
+    OpenDetail(CellRef),
+    /// Something happened in one of the detail windows.
+    Detail(window::Id, DetailMessage),
     /// A window was closed; the main window closing exits the app.
     WindowClosed(window::Id),
-    /// Right-click on a cell. The payload is the cell's clipboard text,
-    /// None when the cell has nothing to copy.
-    OpenCellMenu(Option<String>),
+    /// Right-click on a cell. The payload is the cell, None when it has
+    /// nothing to act on.
+    OpenCellMenu(Option<CellRef>),
     CloseCellMenu,
     /// Escape pressed in the given window.
     EscapePressed(window::Id),
@@ -247,8 +251,6 @@ impl App {
                 })
             }
             Message::WindowResized(window, size) => {
-                // Detail windows lay themselves out; only the main window
-                // drives the table layout
                 if window == self.main_window {
                     self.viewport_height = size.height;
                     self.viewport_width = size.width;
@@ -320,15 +322,31 @@ impl App {
                 self.cell_menu = None;
                 iced::clipboard::write(value)
             }
-            Message::OpenDetail(value) => {
+            Message::OpenDetail(cell) => {
                 self.cell_menu = None;
+                // Wide enough for a full hex dump line without scrolling
+                let size = Size::new(660.0, 460.0);
                 let (window, open) = window::open(window::Settings {
-                    size: Size::new(520.0, 420.0),
+                    size,
                     ..window::Settings::default()
                 });
-                self.details.insert(window, CellDetail::new(value));
-                open.map(|_| Message::NoOp)
+                self.details.insert(window, CellDetail::new(&cell.value));
+                let open = open.map(|_| Message::NoOp);
+
+                // The window opens right away and fills in when the bytes
+                // arrive; a blob can take a while to reach the disk and back
+                if cell.value.needs_full_read() {
+                    Task::batch([open, self.read_cell(window, cell.row, cell.column)])
+                } else {
+                    open
+                }
             }
+            // The window may already be closed, and a load that finishes
+            // after it then has nothing to report to
+            Message::Detail(window, message) => match self.details.get_mut(&window) {
+                Some(detail) => detail.update(message),
+                None => Task::none(),
+            },
             Message::WindowClosed(window) => {
                 if window == self.main_window {
                     // A daemon outlives its windows; closing the main
@@ -374,6 +392,34 @@ impl App {
                     .expect("load worker panicked")
             },
             Message::Loaded,
+        )
+    }
+
+    /// Read one cell's full content for a detail window.
+    ///
+    /// Runs on a blocking worker, like row loading: a blob read can take as
+    /// long as a decode and neither may happen on the UI thread. Unlike a
+    /// row load it holds the source only long enough to say where the value
+    /// lives — the read itself runs detached, so the table keeps rendering
+    /// and keeps loading rows while a gigabyte comes off disk.
+    fn read_cell(&self, window: window::Id, row: usize, column: usize) -> Task<Message> {
+        let Some(data) = &self.data_source else {
+            return Task::none();
+        };
+        let data = Arc::clone(data);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let reader = data
+                        .lock()
+                        .expect("data source lock poisoned")
+                        .cell_reader(row, column);
+                    reader?.read().map(std::sync::Arc::new)
+                })
+                .await
+                .expect("cell read worker panicked")
+            },
+            move |content| Message::Detail(window, DetailMessage::Loaded(content)),
         )
     }
 
@@ -433,7 +479,7 @@ impl App {
 
     fn view(&self, window: window::Id) -> Element<'_, Message> {
         if let Some(detail) = self.details.get(&window) {
-            return detail.view();
+            return detail.view(window);
         }
 
         if let Some(error) = &self.error {
@@ -535,12 +581,17 @@ fn run_load(data: &Mutex<Box<dyn TableData>>, request: LoadRequest) -> LoadOutco
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cell::CellValue;
 
     fn app_with_open_menu() -> App {
         let mut app = App::empty(window::Id::unique(), "test.csv".to_string(), None);
         app.cell_menu = Some(CellMenu::open(
             Point::ORIGIN,
-            Some("value".to_string()),
+            Some(CellRef {
+                row: 0,
+                column: 0,
+                value: CellValue::from("value"),
+            }),
             Size::new(800.0, 600.0),
         ));
         app
@@ -560,7 +611,10 @@ mod tests {
     fn test_escape_in_detail_window_leaves_cell_menu_alone() {
         let mut app = app_with_open_menu();
         let detail = window::Id::unique();
-        app.details.insert(detail, CellDetail::new("value".to_string()));
+        app.details.insert(
+            detail,
+            CellDetail::new(&CellValue::from("value")),
+        );
 
         // The detail window closes asynchronously; what matters here is that
         // the main window's menu is not dismissed behind the user's back

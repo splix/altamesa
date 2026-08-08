@@ -1,6 +1,6 @@
-use crate::cell::{CellBytes, CellValue, Row};
+use crate::cell::{error_row, CellBytes, CellValue, IntWidth, Row};
 use crate::columns::SAMPLE_ROWS;
-use crate::data_source::DataSource;
+use crate::data_source::{CellContent, CellReader, DataSource};
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, RecordBatch, UInt64Array,
@@ -12,6 +12,7 @@ use arrow::util::display::{ArrayFormatter, FormatOptions};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
+use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use std::fs::File;
 use std::ops::Range;
@@ -251,6 +252,54 @@ impl ParquetDataSource {
 
         (row_groups, RowSelection::from(selectors))
     }
+
+}
+
+/// Reads one binary value, narrowed to the row and column that hold it: the
+/// row selection skips every other row, and the projection keeps neighbouring
+/// blob columns from being decoded at all.
+///
+/// Reads here are stateless, so it carries its own file handle and owes the
+/// source nothing once built.
+struct ParquetCellReader {
+    file: File,
+    metadata: ArrowReaderMetadata,
+    row_groups: Vec<usize>,
+    selection: RowSelection,
+    projection: ProjectionMask,
+}
+
+impl ParquetCellReader {
+    fn read_content(self) -> Result<Option<CellContent>, ParquetError> {
+        let mut reader = ParquetRecordBatchReaderBuilder::new_with_metadata(self.file, self.metadata)
+            .with_row_groups(self.row_groups)
+            .with_row_selection(self.selection)
+            .with_projection(self.projection)
+            .build()?;
+
+        let Some(batch) = reader.next().transpose()? else {
+            return Ok(None);
+        };
+        let Some(column) = batch.columns().first() else {
+            return Ok(None);
+        };
+
+        let options = FormatOptions::default();
+        let formatter = CellFormatter::new(column, &options)?;
+        Ok(formatter.binary_value(0).map(CellContent::from_slice))
+    }
+}
+
+impl CellReader for ParquetCellReader {
+    fn read(self: Box<Self>) -> Option<CellContent> {
+        match self.read_content() {
+            Ok(content) => content,
+            Err(e) => {
+                tracing::warn!(%e, "failed to read parquet cell content");
+                None
+            }
+        }
+    }
 }
 
 /// Union of two failed-row ranges. Rows between them are treated as failed
@@ -262,15 +311,6 @@ fn merge_failed(a: Option<Range<usize>>, b: Option<Range<usize>>) -> Option<Rang
         (a, None) => a,
         (None, b) => b,
     }
-}
-
-/// A row the footer promises but the data pages cannot deliver.
-fn error_row(num_columns: usize) -> Row {
-    let mut row = vec![CellValue::Empty; num_columns];
-    if let Some(first) = row.first_mut() {
-        *first = "<decode error>".into();
-    }
-    row
 }
 
 /// Convert a batch to cell rows and append them to `rows`.
@@ -305,7 +345,11 @@ enum CellFormatter<'a> {
     },
     /// Numeric columns, cast once per batch to a canonical width so cells
     /// carry typed numbers instead of pre-rendered text.
-    Int(Int64Array),
+    Int {
+        array: Int64Array,
+        /// Width the column was declared at, kept through the cast.
+        width: IntWidth,
+    },
     /// u64 is the one integer width i64 cannot hold, so it keeps its own array.
     UInt(UInt64Array),
     Float32(Float32Array),
@@ -342,9 +386,12 @@ impl<'a> CellFormatter<'a> {
             | DataType::Int64
             | DataType::UInt8
             | DataType::UInt16
-            | DataType::UInt32 => Ok(Self::Int(
-                cast(column, &DataType::Int64)?.as_primitive::<Int64Type>().clone(),
-            )),
+            | DataType::UInt32 => Ok(Self::Int {
+                array: cast(column, &DataType::Int64)?.as_primitive::<Int64Type>().clone(),
+                // The cast widens the values; the schema still says how wide
+                // the file declared them, which is what a byte view shows
+                width: int_width(column.data_type()),
+            }),
             DataType::UInt64 => Ok(Self::UInt(column.as_primitive::<UInt64Type>().clone())),
             // Float16 has no cell shape of its own; f32 holds it exactly
             DataType::Float16 | DataType::Float32 => Ok(Self::Float32(
@@ -362,19 +409,11 @@ impl<'a> CellFormatter<'a> {
 
     fn cell(&self, row: usize) -> CellValue {
         match self {
-            Self::Binary {
-                column,
-                values,
-                keys,
-            } => {
-                if column.is_null(row) {
-                    CellValue::Empty
-                } else {
-                    let index = keys.as_ref().map_or(row, |keys| keys[row]);
-                    CellValue::Bytes(CellBytes::from(byte_value(values, index)))
-                }
-            }
-            Self::Int(array) => number_cell(array, row, |v| v.into()),
+            Self::Binary { .. } => match self.binary_value(row) {
+                Some(bytes) => CellValue::Bytes(CellBytes::from(bytes)),
+                None => CellValue::Empty,
+            },
+            Self::Int { array, width } => number_cell(array, row, |v| CellValue::int(v, *width)),
             Self::UInt(array) => number_cell(array, row, |v| v.into()),
             Self::Float32(array) => number_cell(array, row, |v| v.into()),
             Self::Float64(array) => number_cell(array, row, |v| v.into()),
@@ -387,6 +426,29 @@ impl<'a> CellFormatter<'a> {
             }
         }
     }
+
+    /// The bytes behind a binary value, resolved through the dictionary when
+    /// the column has one. None for null, and for columns that are not
+    /// binary at all.
+    ///
+    /// The one place that knows how a binary column stores its content: the
+    /// size hint a cell shows and the full content a detail view reads are
+    /// both taken from here, so they cannot drift apart.
+    fn binary_value(&self, row: usize) -> Option<&[u8]> {
+        let Self::Binary {
+            column,
+            values,
+            keys,
+        } = self
+        else {
+            return None;
+        };
+        if column.is_null(row) {
+            return None;
+        }
+        let index = keys.as_ref().map_or(row, |keys| keys[row]);
+        Some(byte_value(values, index))
+    }
 }
 
 fn number_cell<T: arrow::datatypes::ArrowPrimitiveType>(
@@ -398,6 +460,18 @@ fn number_cell<T: arrow::datatypes::ArrowPrimitiveType>(
         CellValue::Empty
     } else {
         to_cell(array.value(row))
+    }
+}
+
+/// Width an integer column was declared at. Anything else is a caller error
+/// — only integer columns reach this — and 64 bits is the widest guess that
+/// cannot lose information.
+fn int_width(data_type: &DataType) -> IntWidth {
+    match data_type {
+        DataType::Int8 | DataType::UInt8 => IntWidth::Bits8,
+        DataType::Int16 | DataType::UInt16 => IntWidth::Bits16,
+        DataType::Int32 | DataType::UInt32 => IntWidth::Bits32,
+        _ => IntWidth::Bits64,
     }
 }
 
@@ -512,6 +586,25 @@ impl DataSource for ParquetDataSource {
             }
         }
     }
+
+    fn cell_reader(&self, row: usize, column: usize) -> Option<Box<dyn CellReader>> {
+        // Bounds are checked here rather than left to the reader: a
+        // projection over a column the schema does not have panics
+        if row >= self.total_rows || column >= self.headers.len() {
+            return None;
+        }
+
+        let (row_groups, selection) = self.plan_read(row, row + 1);
+        Some(Box::new(ParquetCellReader {
+            file: self.file.try_clone().ok()?,
+            metadata: self.metadata.clone(),
+            row_groups,
+            selection,
+            // Headers come from the arrow schema's top-level fields, which
+            // are the parquet schema's roots in the same order
+            projection: ProjectionMask::roots(self.metadata.parquet_schema(), [column]),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -526,6 +619,14 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
     use tempfile::NamedTempFile;
+
+    /// The content a detail window would read for one cell.
+    fn cell_bytes(source: &ParquetDataSource, row: usize, column: usize) -> Option<Vec<u8>> {
+        source
+            .cell_reader(row, column)
+            .and_then(|reader| reader.read())
+            .map(|content| content.bytes)
+    }
 
     fn write_parquet(batch: &RecordBatch, max_row_group_size: usize) -> NamedTempFile {
         let file = NamedTempFile::new().unwrap();
@@ -575,8 +676,8 @@ mod tests {
         let file = write_parquet(&people_batch(3), 1000);
         let source = ParquetDataSource::new(file.path()).unwrap();
 
-        assert_eq!(source.get_row(0), Some(&vec!["Name0".into(), 0i64.into()]));
-        assert_eq!(source.get_row(2), Some(&vec!["Name2".into(), 2i64.into()]));
+        assert_eq!(source.get_row(0), Some(&vec!["Name0".into(), 0i32.into()]));
+        assert_eq!(source.get_row(2), Some(&vec!["Name2".into(), 2i32.into()]));
     }
 
     #[test]
@@ -780,6 +881,85 @@ mod tests {
     }
 
     #[test]
+    fn test_cell_bytes_reads_a_blob_the_cache_dropped() {
+        // Two rows of distinct content, both past the size-hint threshold
+        let values = BinaryArray::from_vec(vec![&[0xaau8; 40] as &[u8], &[0xbbu8; 50]]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("payload", Arc::new(values) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        // The row itself knows only the size
+        assert_eq!(source.get_row(1).unwrap()[0].to_string(), "<50 bytes>");
+        // Reading goes back to the file for the content, and lands on the
+        // row that was asked for
+        assert_eq!(cell_bytes(&source, 1, 0), Some(vec![0xbb; 50]));
+        assert_eq!(cell_bytes(&source, 0, 0), Some(vec![0xaa; 40]));
+    }
+
+    #[test]
+    fn test_cell_bytes_across_row_groups() {
+        // One row per group: reading row 2 must select the third group
+        let values =
+            BinaryArray::from_vec(vec![&[1u8; 40] as &[u8], &[2u8; 40], &[3u8; 40], &[4u8; 40]]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("payload", Arc::new(values) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 2, 0), Some(vec![3u8; 40]));
+    }
+
+    #[test]
+    fn test_cell_bytes_of_dictionary_encoded_binary() {
+        let values = BinaryArray::from_vec(vec![&[0xaau8; 40] as &[u8], &[0xbbu8; 40]]);
+        let keys = Int32Array::from(vec![0, 1, 0]);
+        let dict = DictionaryArray::new(keys, Arc::new(values));
+        let batch =
+            RecordBatch::try_from_iter(vec![("payload", Arc::new(dict) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        // Row 2 shares row 0's dictionary entry
+        assert_eq!(cell_bytes(&source, 2, 0), Some(vec![0xaa; 40]));
+    }
+
+    #[test]
+    fn test_cell_bytes_picks_the_asked_for_column() {
+        let first = BinaryArray::from_vec(vec![&[0x11u8; 40] as &[u8]]);
+        let second = BinaryArray::from_vec(vec![&[0x22u8; 40] as &[u8]]);
+        let batch = RecordBatch::try_from_iter(vec![
+            ("first", Arc::new(first) as ArrayRef),
+            ("second", Arc::new(second) as ArrayRef),
+        ])
+        .unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 0, 1), Some(vec![0x22; 40]));
+    }
+
+    #[test]
+    fn test_cell_bytes_of_a_non_binary_column_is_none() {
+        let file = write_parquet(&people_batch(3), 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 0, 0), None);
+    }
+
+    #[test]
+    fn test_cell_bytes_out_of_range_is_none() {
+        let values = BinaryArray::from_vec(vec![&[0xaau8; 40] as &[u8]]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("payload", Arc::new(values) as ArrayRef)]).unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 99, 0), None);
+        assert_eq!(cell_bytes(&source, 0, 99), None);
+    }
+
+    #[test]
     fn test_dictionary_encoded_binary_as_length() {
         let values = BinaryArray::from_vec(vec![&[1u8, 2, 3, 4] as &[u8], &[5u8, 6]]);
         let keys = Int32Array::from(vec![0, 1, 0]);
@@ -807,8 +987,8 @@ mod tests {
         let source = ParquetDataSource::new(file.path()).unwrap();
 
         assert_eq!(source.headers(), &["id", "optional_name"]);
-        assert_eq!(source.get_row(0), Some(&vec![1i64.into(), "Alice".into()]));
-        assert_eq!(source.get_row(1), Some(&vec![2i64.into(), CellValue::Empty]));
+        assert_eq!(source.get_row(0), Some(&vec![1i32.into(), "Alice".into()]));
+        assert_eq!(source.get_row(1), Some(&vec![2i32.into(), CellValue::Empty]));
     }
 
     #[test]

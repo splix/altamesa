@@ -1,18 +1,20 @@
-use crate::cell::{CellBytes, CellValue, Row};
+use crate::cell::{error_row, CellBytes, CellValue, Row};
 use crate::columns::SAMPLE_ROWS;
-use crate::data_source::DataSource;
+use crate::data_source::{CellContent, CellReader, DataSource};
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use apache_avro::types::Value;
 use apache_avro::{BlockPosition, Reader};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Maximum rows to keep in the sliding cache.
 const MAX_CACHE_ROWS: usize = 50_000;
 
 pub struct AvroDataSource {
+    /// Kept so a cell read can open its own reader instead of moving this one.
+    path: PathBuf,
     /// Reader kept alive for forward reads and block-level seeking.
     reader: Reader<'static, BufReader<File>>,
     headers: Vec<String>,
@@ -66,6 +68,7 @@ impl AvroDataSource {
         cache.replace(0, rows);
 
         Ok(Self {
+            path: path.to_path_buf(),
             reader,
             headers,
             block_index,
@@ -118,9 +121,15 @@ impl AvroDataSource {
                     self.cache.push(avro_value_to_row(&value, &self.headers));
                     loaded = true;
                 }
-                Some(Err(_)) => {
+                Some(Err(e)) => {
+                    // The record counts toward the block's message count and
+                    // toward every seek that skips over it, so it has to take
+                    // up a row here too — dropping it would shift every row
+                    // below and make row indexes disagree with the file
+                    tracing::warn!(%e, position = self.reader_position, "undecodable avro record, showing an error row");
                     self.reader_position += 1;
-                    continue;
+                    self.cache.push(error_row(self.headers.len()));
+                    loaded = true;
                 }
                 None => {
                     self.eof_reached = true;
@@ -175,7 +184,8 @@ impl AvroDataSource {
                                 track_new_block(&self.reader, &mut self.block_index, &mut self.total_indexed_rows);
                                 prepend.push(avro_value_to_row(&value, &self.headers));
                             }
-                            Some(Err(_)) => {}
+                            // Keeps its place, as in read_forward
+                            Some(Err(_)) => prepend.push(error_row(self.headers.len())),
                             None => break,
                         }
                     }
@@ -314,6 +324,32 @@ fn avro_value_to_row(value: &Value, headers: &[String]) -> Row {
     }
 }
 
+/// The content of a record's binary field, if that is what it holds.
+///
+/// Takes the record by value so the blob moves out of it: a decoded value is
+/// already a full copy of the bytes, and copying it again to hand it over
+/// would double the cost of the largest thing the app ever reads.
+fn field_bytes(record: Value, field: &str) -> Option<Vec<u8>> {
+    let value = match record {
+        Value::Record(fields) => fields
+            .into_iter()
+            .find(|(name, _)| name == field)
+            .map(|(_, value)| value)?,
+        // A non-record file has a single unnamed column
+        other => other,
+    };
+    binary_bytes(value)
+}
+
+fn binary_bytes(value: Value) -> Option<Vec<u8>> {
+    match value {
+        Value::Bytes(bytes) | Value::Fixed(_, bytes) => Some(bytes),
+        // Nullable fields arrive wrapped in their union
+        Value::Union(_, inner) => binary_bytes(*inner),
+        _ => None,
+    }
+}
+
 /// Convert an Avro Value to a cell, keeping typed values typed. Types
 /// without a dedicated cell shape yet (timestamps, decimals, nested
 /// structures) become their display text.
@@ -321,7 +357,7 @@ fn avro_value_to_cell(value: &Value) -> CellValue {
     match value {
         Value::Null => CellValue::Empty,
         Value::Boolean(b) => b.to_string().into(),
-        Value::Int(i) => (*i as i64).into(),
+        Value::Int(i) => (*i).into(),
         Value::Long(l) => (*l).into(),
         Value::Float(f) => (*f).into(),
         Value::Double(d) => (*d).into(),
@@ -424,6 +460,45 @@ impl DataSource for AvroDataSource {
         self.cache.evict_to_limit(MAX_CACHE_ROWS, from);
         result
     }
+
+    fn cell_reader(&self, row: usize, column: usize) -> Option<Box<dyn CellReader>> {
+        let (block, skip) = self.find_block_for_row(row)?;
+        Some(Box::new(AvroCellReader {
+            path: self.path.clone(),
+            block_offset: self.block_index[block].offset,
+            skip,
+            field: self.headers.get(column)?.clone(),
+        }))
+    }
+}
+
+/// Re-reads one record to take a binary field's content from it.
+///
+/// Opens the file again rather than borrowing the source's reader: that
+/// reader is a single cursor the table's own loading depends on, and moving
+/// it here would mean seeking it back afterwards — decoding the whole block
+/// a second time, every blob in it included.
+struct AvroCellReader {
+    path: PathBuf,
+    block_offset: u64,
+    /// Records to decode past the start of the block to reach the row.
+    skip: usize,
+    field: String,
+}
+
+impl CellReader for AvroCellReader {
+    fn read(self: Box<Self>) -> Option<CellContent> {
+        let file = File::open(&self.path).ok()?;
+        let mut reader = Reader::new(BufReader::new(file)).ok()?;
+        reader.seek_to_block(self.block_offset).ok()?;
+        for _ in 0..self.skip {
+            // A record that fails to decode still occupies its position, so
+            // skipping counts it like any other
+            let _skipped = reader.next()?;
+        }
+        let record = reader.next()?.ok()?;
+        field_bytes(record, &self.field).map(CellContent::capped)
+    }
 }
 
 #[cfg(test)]
@@ -431,7 +506,7 @@ mod tests {
     use super::*;
     use apache_avro::types::Record;
     use apache_avro::{Schema, Writer};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use tempfile::NamedTempFile;
 
     fn create_test_avro(schema_json: &str, records: Vec<Vec<(&str, Value)>>) -> NamedTempFile {
@@ -515,11 +590,11 @@ mod tests {
         assert_eq!(source.known_row_count(), 2);
         assert_eq!(
             source.get_row(0),
-            Some(&vec!["Alice".into(), 30i64.into(), "NYC".into()])
+            Some(&vec!["Alice".into(), 30i32.into(), "NYC".into()])
         );
         assert_eq!(
             source.get_row(1),
-            Some(&vec!["Bob".into(), 25i64.into(), "LA".into()])
+            Some(&vec!["Bob".into(), 25i32.into(), "LA".into()])
         );
     }
 
@@ -705,9 +780,9 @@ mod tests {
         assert_eq!(source.headers(), &["id", "optional_name"]);
         assert_eq!(
             source.get_row(0),
-            Some(&vec![1i64.into(), "Alice".into()])
+            Some(&vec![1i32.into(), "Alice".into()])
         );
-        assert_eq!(source.get_row(1), Some(&vec![2i64.into(), CellValue::Empty]));
+        assert_eq!(source.get_row(1), Some(&vec![2i32.into(), CellValue::Empty]));
     }
 
     #[test]
@@ -756,5 +831,180 @@ mod tests {
         assert_eq!(row[3], 0.1234567890123456f64.into());
         assert_eq!(row[4], CellValue::Bytes(CellBytes::Inline(vec![1, 2, 3, 4])));
         assert_eq!(row[4].to_string(), "01020304");
+    }
+
+    /// The content a detail window would read for one cell.
+    fn cell_bytes(source: &AvroDataSource, row: usize, column: usize) -> Option<Vec<u8>> {
+        source
+            .cell_reader(row, column)
+            .and_then(|reader| reader.read())
+            .map(|content| content.bytes)
+    }
+
+    /// A `name`/`payload` file whose blobs are past the size-hint threshold,
+    /// one row per block so reads have to seek.
+    fn blob_file(count: usize) -> NamedTempFile {
+        let schema = r#"
+        {
+            "type": "record",
+            "name": "Blob",
+            "fields": [
+                {"name": "name", "type": "string"},
+                {"name": "payload", "type": "bytes"}
+            ]
+        }
+        "#;
+        let records: Vec<Vec<(&str, Value)>> = (0..count)
+            .map(|i| {
+                vec![
+                    ("name", Value::String(format!("Name{}", i))),
+                    ("payload", Value::Bytes(vec![i as u8; 40])),
+                ]
+            })
+            .collect();
+        create_test_avro_blocks(schema, records, 1)
+    }
+
+    #[test]
+    fn test_cell_bytes_reads_a_blob_the_cache_dropped() {
+        let file = blob_file(4);
+        let source = AvroDataSource::new(file.path()).unwrap();
+
+        // The row itself knows only the size
+        assert_eq!(source.get_row(2).unwrap()[1].to_string(), "<40 bytes>");
+        assert_eq!(cell_bytes(&source, 2, 1), Some(vec![2u8; 40]));
+        assert_eq!(cell_bytes(&source, 0, 1), Some(vec![0u8; 40]));
+    }
+
+    #[test]
+    fn test_rows_still_read_correctly_after_a_cell_read() {
+        // The read seeks the reader away mid-file; rows served afterwards
+        // must still be the rows they claim to be
+        let file = blob_file(6);
+        let mut source = AvroDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 4, 1), Some(vec![4u8; 40]));
+
+        source.ensure_rows_loaded(0, 6);
+        for row in 0..6 {
+            assert_eq!(
+                source.get_row(row).unwrap()[0].to_string(),
+                format!("Name{}", row)
+            );
+        }
+    }
+
+    #[test]
+    fn test_cell_bytes_of_a_non_binary_field_is_none() {
+        let file = blob_file(2);
+        let source = AvroDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 0, 0), None);
+    }
+
+    #[test]
+    fn test_cell_bytes_out_of_range_is_none() {
+        let file = blob_file(2);
+        let source = AvroDataSource::new(file.path()).unwrap();
+
+        assert_eq!(cell_bytes(&source, 99, 1), None);
+        assert_eq!(cell_bytes(&source, 0, 99), None);
+    }
+
+    const DAMAGED_BLOCK_SIZE: usize = 10;
+
+    /// A blob file with its tail damaged: the records in one late block no
+    /// longer decode, while the block header still promises them. The damage
+    /// has to fall past the rows read at open, which are decoded eagerly and
+    /// would fail the open itself.
+    fn damaged_blob_file() -> NamedTempFile {
+        let schema = r#"
+        {
+            "type": "record",
+            "name": "Blob",
+            "fields": [
+                {"name": "name", "type": "string"},
+                {"name": "payload", "type": "bytes"}
+            ]
+        }
+        "#;
+        let records: Vec<Vec<(&str, Value)>> = (0..150)
+            .map(|i| {
+                vec![
+                    ("name", Value::String(format!("Name{}", i))),
+                    ("payload", Value::Bytes(vec![i as u8; 40])),
+                ]
+            })
+            .collect();
+        let mut file = create_test_avro_blocks(schema, records, DAMAGED_BLOCK_SIZE);
+
+        let length = file.as_file().metadata().unwrap().len();
+        let handle = file.as_file_mut();
+        handle.seek(SeekFrom::Start(length * 7 / 10)).unwrap();
+        handle.write_all(&[0xff; 8]).unwrap();
+        handle.flush().unwrap();
+        file
+    }
+
+    /// First row the source could not decode.
+    fn first_damaged_row(source: &AvroDataSource) -> usize {
+        (0..source.known_row_count())
+            .find(|&row| {
+                source
+                    .get_row(row)
+                    .is_some_and(|cells| cells[0].to_string() == "<decode error>")
+            })
+            .expect("the file was supposed to be damaged")
+    }
+
+    #[test]
+    fn test_undecodable_records_keep_their_row_positions() {
+        let file = damaged_blob_file();
+        let mut source = AvroDataSource::new(file.path()).unwrap();
+        source.ensure_rows_loaded(0, 200);
+        let damaged = first_damaged_row(&source);
+
+        // Rows before the damage are still the rows they claim to be
+        for row in 0..damaged {
+            assert_eq!(
+                source.get_row(row).unwrap()[0].to_string(),
+                format!("Name{}", row)
+            );
+        }
+        // And the damaged records still occupy their rows rather than being
+        // dropped, so the count stays a whole number of blocks
+        assert!(source.known_row_count() > damaged);
+        assert_eq!(source.known_row_count() % DAMAGED_BLOCK_SIZE, 0);
+    }
+
+    #[test]
+    fn test_cell_reads_stay_aligned_with_row_indexes_after_damage() {
+        // Finding a cell counts records in the file, while the row handed in
+        // counts rows in the cache; a dropped record would make the two
+        // diverge and quietly return a neighbouring row's content
+        let file = damaged_blob_file();
+        let mut source = AvroDataSource::new(file.path()).unwrap();
+        source.ensure_rows_loaded(0, 200);
+
+        let row = first_damaged_row(&source) - 5;
+        assert_eq!(cell_bytes(&source, row, 1), Some(vec![row as u8; 40]));
+    }
+
+    #[test]
+    fn test_a_cell_read_does_not_disturb_the_shared_reader() {
+        // A cell read opens a reader of its own, so the one the table loads
+        // through stays exactly where it was — whether the read succeeded,
+        // failed on a damaged record, or was never possible at all
+        let file = damaged_blob_file();
+        let mut source = AvroDataSource::new(file.path()).unwrap();
+        source.ensure_rows_loaded(0, 200);
+        let damaged = first_damaged_row(&source);
+        let position = source.reader_position;
+
+        assert!(cell_bytes(&source, damaged - 1, 1).is_some());
+        assert_eq!(cell_bytes(&source, damaged, 1), None);
+        assert_eq!(cell_bytes(&source, 9_999, 1), None);
+
+        assert_eq!(source.reader_position, position);
     }
 }
