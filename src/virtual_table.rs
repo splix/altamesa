@@ -370,9 +370,19 @@ fn build_data_row(
                     },
                     ..Default::default()
                 });
-            mouse_area(cell)
-                .on_right_press(Message::OpenCellMenu(cell_value.clipboard_text()))
-                .into()
+            let value = cell_value.clipboard_text();
+            // A left press here is consumed by the double-click detector, so
+            // the dismiss handler behind the table never sees it — the cell
+            // has to close the menu itself
+            let mut area = mouse_area(cell)
+                .on_press(Message::CloseCellMenu)
+                .on_right_press(Message::OpenCellMenu(value.clone()));
+            // Cells with nothing to show (empty, still loading, size-only
+            // binary) open no detail window, same as the disabled menu item
+            if let Some(value) = value {
+                area = area.on_double_click(Message::OpenDetail(value));
+            }
+            area.into()
         })
         .collect();
 

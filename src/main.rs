@@ -16,6 +16,7 @@ use cell_menu::CellMenu;
 use columns::{Columns, SAMPLE_ROWS};
 use csv_source::CsvDataSource;
 use data_source::TableData;
+use iced::event::{self, Event};
 use iced::keyboard::{self, Key};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{center, column, container, mouse_area, stack, text};
@@ -97,6 +98,8 @@ pub enum Message {
     /// None when the cell has nothing to copy.
     OpenCellMenu(Option<String>),
     CloseCellMenu,
+    /// Escape pressed in the given window.
+    EscapePressed(window::Id),
     /// Put the value on the system clipboard and close the menu.
     CopyCell(String),
     /// A background load finished.
@@ -303,6 +306,16 @@ impl App {
                 self.cell_menu = None;
                 Task::none()
             }
+            Message::EscapePressed(window) => {
+                // Escape dismisses whatever the key was aimed at: a detail
+                // window closes itself, the main window drops its cell menu
+                if self.details.contains_key(&window) {
+                    window::close(window)
+                } else {
+                    self.cell_menu = None;
+                    Task::none()
+                }
+            }
             Message::CopyCell(value) => {
                 self.cell_menu = None;
                 iced::clipboard::write(value)
@@ -394,18 +407,28 @@ impl App {
                     Key::Named(keyboard::key::Named::PageDown) => Some(Message::PageDown),
                     Key::Named(keyboard::key::Named::Home) => Some(Message::Home),
                     Key::Named(keyboard::key::Named::End) => Some(Message::End),
-                    Key::Named(keyboard::key::Named::Escape) => Some(Message::CloseCellMenu),
                     _ => None,
                 },
                 _ => None,
             }
         }).map(|opt| opt.unwrap_or(Message::NoOp));
 
+        // Escape is routed per window — which one it reached decides whether
+        // it closes a detail window or the cell menu — and only the raw
+        // event stream carries the window it was pressed in
+        let escape_sub = event::listen_with(|event, _status, window| match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Message::EscapePressed(window)),
+            _ => None,
+        });
+
         let resize_sub = window::resize_events()
             .map(|(window, size)| Message::WindowResized(window, size));
         let close_sub = window::close_events().map(Message::WindowClosed);
 
-        Subscription::batch([keyboard_sub, resize_sub, close_sub])
+        Subscription::batch([keyboard_sub, escape_sub, resize_sub, close_sub])
     }
 
     fn view(&self, window: window::Id) -> Element<'_, Message> {
@@ -506,5 +529,43 @@ fn run_load(data: &Mutex<Box<dyn TableData>>, request: LoadRequest) -> LoadOutco
         request,
         total_rows: source.known_row_count(),
         is_eof: source.is_eof(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with_open_menu() -> App {
+        let mut app = App::empty(window::Id::unique(), "test.csv".to_string(), None);
+        app.cell_menu = Some(CellMenu::open(
+            Point::ORIGIN,
+            Some("value".to_string()),
+            Size::new(800.0, 600.0),
+        ));
+        app
+    }
+
+    #[test]
+    fn test_escape_closes_cell_menu_in_main_window() {
+        let mut app = app_with_open_menu();
+        let main_window = app.main_window;
+
+        let _task = app.update(Message::EscapePressed(main_window));
+
+        assert!(app.cell_menu.is_none());
+    }
+
+    #[test]
+    fn test_escape_in_detail_window_leaves_cell_menu_alone() {
+        let mut app = app_with_open_menu();
+        let detail = window::Id::unique();
+        app.details.insert(detail, CellDetail::new("value".to_string()));
+
+        // The detail window closes asynchronously; what matters here is that
+        // the main window's menu is not dismissed behind the user's back
+        let _task = app.update(Message::EscapePressed(detail));
+
+        assert!(app.cell_menu.is_some());
     }
 }
