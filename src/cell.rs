@@ -171,6 +171,20 @@ impl CellValue {
         }
     }
 
+    /// The value as a file would hold it: its text where it has one, the
+    /// bytes themselves where it does not.
+    ///
+    /// Not [`Self::raw_bytes`], which is the byte view a hex dump shows. A
+    /// saved number has to read as the number — the way the table, the
+    /// clipboard and the file it came from all render it — not as the eight
+    /// machine bytes behind it.
+    pub fn file_bytes(&self) -> Cow<'_, [u8]> {
+        match self.as_text() {
+            Some(text) => Cow::Owned(text.into_bytes()),
+            None => self.raw_bytes(),
+        }
+    }
+
     /// The value's content as bytes, for views that inspect it byte by byte.
     ///
     /// Binary yields the bytes the file holds and numbers their machine
@@ -408,6 +422,25 @@ mod tests {
     #[test]
     fn test_raw_bytes_of_text_is_its_utf8() {
         assert_eq!(CellValue::from("héllo").raw_bytes().as_ref(), "héllo".as_bytes());
+    }
+
+    #[test]
+    fn test_file_bytes_of_a_number_are_its_digits() {
+        // What the table shows, not the machine bytes the hex tab shows
+        assert_eq!(CellValue::from(9999999999i64).file_bytes().as_ref(), b"9999999999");
+        assert_eq!(CellValue::from(0.1f32).file_bytes().as_ref(), b"0.1");
+    }
+
+    #[test]
+    fn test_file_bytes_of_binary_are_the_bytes_themselves() {
+        // A blob has no text form, so it saves as what the file holds
+        let cell = CellValue::from(&[0x01u8, 0xab][..]);
+        assert_eq!(cell.file_bytes().as_ref(), &[0x01, 0xab]);
+    }
+
+    #[test]
+    fn test_file_bytes_of_text_are_its_utf8() {
+        assert_eq!(CellValue::from("héllo").file_bytes().as_ref(), "héllo".as_bytes());
     }
 
     #[test]

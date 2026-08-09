@@ -1,12 +1,14 @@
-use crate::cell::CellValue;
-use crate::data_source::CellContent;
+use crate::cell::CellRef;
+use crate::cell_save::{SaveError, SaveOutcome};
+use crate::data_source::{CellContent, CellExtent};
 use crate::virtual_scroll::VirtualScroll;
 use crate::{hex_dump, Message};
-use iced::alignment::Horizontal;
+use iced::alignment::{Horizontal, Vertical};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{button, column, container, scrollable, text, Row};
+use iced::widget::{button, column, container, row, scrollable, text, Row};
 use iced::{window, Background, Border, Color, Element, Fill, Font, Length, Task, Theme};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Height one dump line is laid out at. Set on the text itself as well, so
@@ -48,6 +50,18 @@ pub enum DetailMessage {
     /// which is the only thing that knows how tall the dump area really is.
     Scrolled { offset: f32, pane_height: f32 },
     Copy,
+    /// A save the app ran on this window's behalf finished.
+    Saved(SaveOutcome),
+}
+
+/// What the Save button has been up to, as the window reports it.
+enum SaveState {
+    /// Nothing saved yet, or the last attempt was called off.
+    Idle,
+    /// A destination is being chosen, or the bytes are on their way to it.
+    Busy,
+    Written(PathBuf),
+    Failed(SaveError),
 }
 
 /// The value's bytes, or why they are not here.
@@ -66,6 +80,10 @@ enum Dump {
 /// More projections of the same value (parsed JSON, decoded timestamps, …)
 /// are expected to land as sibling tabs.
 pub struct CellDetail {
+    /// The cell this window was opened on. Kept whole because a save goes
+    /// back to the file for the value: what the window holds is capped, and
+    /// a saved file must not be.
+    cell: CellRef,
     /// None for binary values: hex digits are not a text rendering of a
     /// blob, so those windows show the byte view alone.
     text: Option<String>,
@@ -76,11 +94,12 @@ pub struct CellDetail {
     first_line: usize,
     /// Height of the dump area, which is how many lines that is.
     pane_height: f32,
+    save: SaveState,
 }
 
 impl CellDetail {
-    pub fn new(value: &CellValue) -> Self {
-        let text = value.as_text();
+    pub fn new(cell: CellRef) -> Self {
+        let text = cell.value.as_text();
         Self {
             // Binary opens on the only tab it has
             tab: if text.is_some() {
@@ -88,15 +107,32 @@ impl CellDetail {
             } else {
                 DetailTab::Hex
             },
-            text,
-            dump: if value.needs_full_read() {
+            dump: if cell.value.needs_full_read() {
                 Dump::Loading
             } else {
-                Dump::Ready(Arc::new(CellContent::capped(value.raw_bytes().into_owned())))
+                Dump::Ready(Arc::new(CellContent::from_vec(
+                    cell.value.raw_bytes().into_owned(),
+                    CellExtent::Viewable,
+                )))
             },
+            text,
+            cell,
             first_line: 0,
             pane_height: ASSUMED_PANE_HEIGHT,
+            save: SaveState::Idle,
         }
+    }
+
+    /// The cell on show, which is what a save writes out.
+    pub fn cell(&self) -> &CellRef {
+        &self.cell
+    }
+
+    /// A save started elsewhere: the app owns the data source the value may
+    /// have to be re-read from, so it runs the save and the window only
+    /// reports on it.
+    pub fn saving(&mut self) {
+        self.save = SaveState::Busy;
     }
 
     pub fn update(&mut self, message: DetailMessage) -> Task<Message> {
@@ -122,6 +158,13 @@ impl CellDetail {
                     return iced::clipboard::write(text);
                 }
             }
+            DetailMessage::Saved(outcome) => {
+                self.save = match outcome {
+                    SaveOutcome::Cancelled => SaveState::Idle,
+                    SaveOutcome::Written(path) => SaveState::Written(path),
+                    SaveOutcome::Failed(error) => SaveState::Failed(error),
+                }
+            }
         }
         Task::none()
     }
@@ -131,7 +174,7 @@ impl CellDetail {
     /// rendering the pane line by line.
     fn clipboard_text(&self) -> Option<String> {
         match (self.tab, &self.dump) {
-            (DetailTab::Text, _) => self.text.clone(),
+            (DetailTab::Text, _) => self.text.as_deref().map(clipped),
             (DetailTab::Hex, Dump::Ready(content)) => {
                 Some(hex_dump::dump(&content.bytes, MAX_CLIPBOARD_BYTES))
             }
@@ -155,10 +198,20 @@ impl CellDetail {
             copy = copy.on_press(Message::Detail(window, DetailMessage::Copy));
         }
 
-        let actions = container(copy)
-            .width(Fill)
-            .align_x(Horizontal::Right)
-            .padding(8);
+        // Trailing dots, because the click opens a dialog rather than saving
+        let mut save = button(text("Save…").size(13)).padding([6, 16]);
+        if !matches!(self.save, SaveState::Busy) {
+            save = save.on_press(Message::SaveCell(window));
+        }
+
+        let actions = container(
+            row![self.save_status(), copy, save]
+                .spacing(8)
+                .align_y(Vertical::Center),
+        )
+        .width(Fill)
+        .align_x(Horizontal::Right)
+        .padding(8);
 
         let pane = match self.tab {
             DetailTab::Text => self.text_pane(),
@@ -173,6 +226,32 @@ impl CellDetail {
         content.push(pane).push(actions).into()
     }
 
+    /// How the last save went, next to the button that started it.
+    ///
+    /// Takes the free width so the buttons stay put, and never wraps: a long
+    /// destination path would otherwise grow the row it sits in.
+    fn save_status(&self) -> Element<'_, Message> {
+        let (message, color) = match &self.save {
+            SaveState::Idle => (String::new(), Color::TRANSPARENT),
+            SaveState::Busy => ("Saving…".to_string(), Color::from_rgb(0.65, 0.65, 0.70)),
+            SaveState::Written(path) => (
+                format!("Saved to {}", path.display()),
+                Color::from_rgb(0.55, 0.80, 0.55),
+            ),
+            SaveState::Failed(error) => (
+                format!("Could not save: {}", error),
+                Color::from_rgb(0.95, 0.55, 0.55),
+            ),
+        };
+
+        text(message)
+            .size(12)
+            .color(color)
+            .wrapping(Wrapping::None)
+            .width(Fill)
+            .into()
+    }
+
     /// Says so when the file holds more than the window does, rather than
     /// letting the dump end without explanation.
     fn truncation_notice(&self) -> Option<Element<'_, Message>> {
@@ -183,8 +262,9 @@ impl CellDetail {
             return None;
         }
 
+        // Says what Save does too: the cap is the window's, not the value's
         let message = format!(
-            "Showing the first {} of {} — this value is larger than the viewer will hold.",
+            "Showing the first {} of {} — this value is larger than the viewer will hold. Save writes all of it.",
             human_size(content.bytes.len()),
             human_size(content.total_len),
         );
@@ -299,6 +379,27 @@ impl CellDetail {
     }
 }
 
+/// The clipboard's share of a text value, with a line saying what was left
+/// out — the same cap and the same note the dump gets, because a value long
+/// enough to freeze the clipboard is just as long on either tab.
+///
+/// Cuts on a character boundary: the cap counts bytes, and a string cannot
+/// be split in the middle of one.
+fn clipped(text: &str) -> String {
+    if text.len() <= MAX_CLIPBOARD_BYTES {
+        return text.to_string();
+    }
+    let end = (0..=MAX_CLIPBOARD_BYTES)
+        .rev()
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(0);
+    format!(
+        "{}\n… {} more bytes not shown",
+        &text[..end],
+        text.len() - end
+    )
+}
+
 /// A byte count in the largest unit that keeps it short.
 fn human_size(bytes: usize) -> String {
     const UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];
@@ -356,15 +457,22 @@ fn tab_style(selected: bool, status: button::Status) -> button::Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cell::CellBytes;
+    use crate::cell::{CellBytes, CellValue};
     use crate::data_source::MAX_CELL_BYTES;
 
     fn detail(value: CellValue) -> CellDetail {
-        CellDetail::new(&value)
+        CellDetail::new(CellRef {
+            row: 0,
+            column: 0,
+            value,
+        })
     }
 
     fn loaded(bytes: Vec<u8>) -> DetailMessage {
-        DetailMessage::Loaded(Some(Arc::new(CellContent::capped(bytes))))
+        DetailMessage::Loaded(Some(Arc::new(CellContent::from_vec(
+            bytes,
+            CellExtent::Viewable,
+        ))))
     }
 
     #[test]
@@ -432,12 +540,82 @@ mod tests {
     }
 
     #[test]
+    fn test_a_window_knows_which_cell_it_saves() {
+        // The position is what a save goes back to the file with
+        let detail = CellDetail::new(CellRef {
+            row: 7,
+            column: 2,
+            value: CellValue::Bytes(CellBytes::Size(4096)),
+        });
+        assert_eq!((detail.cell().row, detail.cell().column), (7, 2));
+    }
+
+    #[test]
+    fn test_a_finished_save_names_its_file() {
+        let mut detail = detail(CellValue::from("value"));
+        detail.saving();
+        assert!(matches!(detail.save, SaveState::Busy));
+
+        let path = PathBuf::from("/tmp/value.txt");
+        let _ = detail.update(DetailMessage::Saved(SaveOutcome::Written(path.clone())));
+
+        assert!(matches!(&detail.save, SaveState::Written(saved) if saved == &path));
+    }
+
+    #[test]
+    fn test_a_cancelled_save_leaves_no_trace() {
+        let mut detail = detail(CellValue::from("value"));
+        detail.saving();
+
+        let _ = detail.update(DetailMessage::Saved(SaveOutcome::Cancelled));
+
+        assert!(matches!(detail.save, SaveState::Idle));
+    }
+
+    #[test]
+    fn test_a_failed_save_says_so() {
+        let mut detail = detail(CellValue::from("value"));
+        let _ = detail.update(DetailMessage::Saved(SaveOutcome::Failed(
+            SaveError::Unavailable,
+        )));
+
+        assert!(matches!(detail.save, SaveState::Failed(_)));
+    }
+
+    #[test]
     fn test_clipboard_stops_at_the_cap() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
         let _ = detail.update(loaded(vec![0u8; MAX_CLIPBOARD_BYTES + 1]));
 
         let copied = detail.clipboard_text().unwrap();
         assert_eq!(copied.lines().last(), Some("… 1 more bytes not shown"));
+    }
+
+    #[test]
+    fn test_text_stops_at_the_clipboard_cap_too() {
+        // The tab every non-binary value opens on, so the cap has to hold
+        // here as much as it does on the dump
+        let detail = detail(CellValue::from("x".repeat(MAX_CLIPBOARD_BYTES + 5)));
+
+        let copied = detail.clipboard_text().unwrap();
+        assert_eq!(copied.lines().last(), Some("… 5 more bytes not shown"));
+        assert!(copied.len() < MAX_CLIPBOARD_BYTES + 100);
+    }
+
+    #[test]
+    fn test_a_clipped_value_keeps_its_characters_whole() {
+        // A cut mid-character would panic on the slice, so it lands on the
+        // boundary below the cap
+        let text = "é".repeat(MAX_CLIPBOARD_BYTES);
+        let clipped = clipped(&text);
+
+        assert!(clipped.starts_with("é"));
+        assert!(clipped.contains("more bytes not shown"));
+    }
+
+    #[test]
+    fn test_a_short_value_is_copied_as_it_is() {
+        assert_eq!(clipped("value"), "value");
     }
 
     #[test]

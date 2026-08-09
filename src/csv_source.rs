@@ -1,55 +1,144 @@
-use crate::cell::{CellValue, Row};
+use crate::cell::{error_row, CellValue, Row};
 use crate::columns::SAMPLE_ROWS;
 use crate::data_source::DataSource;
+use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const LOAD_BATCH_SIZE: usize = 1000;
+/// Maximum rows to keep in the sliding cache, as for the other sources: a
+/// CSV can be larger than memory, and holding every row it ever showed is
+/// how a viewer of a 20 GB file gets killed halfway through it.
+const MAX_CACHE_ROWS: usize = 50_000;
 
+/// Data source for a delimited text file.
+///
+/// A CSV reader is a one-way cursor over an unindexed file: it can say what
+/// comes next and nothing else. Rows behind the cursor are reachable only by
+/// opening the file again and counting from the top, which is what scrolling
+/// back past the cache does here.
 pub struct CsvDataSource {
+    /// Kept for exactly those re-reads.
+    path: PathBuf,
     headers: Vec<String>,
-    rows: Vec<Row>,
+    cache: RowCache,
+    /// The open cursor; None once it has run out of file.
     reader: Option<csv::Reader<BufReader<File>>>,
+    /// Global index of the row the cursor will yield next, which is also
+    /// where the cache ends.
+    reader_position: usize,
+    /// Rows seen so far. Final once [`Self::eof_reached`] is set, and never
+    /// falls back when a re-read starts over from the top.
+    discovered_rows: usize,
+    /// Whether the file has been read to its end at least once, which is
+    /// when the row count stops being a lower bound.
     eof_reached: bool,
+}
+
+/// A cursor on the first record of the file.
+fn open(path: &Path) -> Result<csv::Reader<BufReader<File>>, csv::Error> {
+    let file = File::open(path)?;
+    Ok(csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_reader(BufReader::new(file)))
 }
 
 impl CsvDataSource {
     pub fn new(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let file = File::open(path)?;
-        let mut reader = csv::ReaderBuilder::new()
-            .has_headers(true)
-            .from_reader(BufReader::new(file));
+        let mut reader = open(path)?;
+        let headers: Vec<String> = reader.headers()?.iter().map(|h| h.to_string()).collect();
 
-        let headers: Vec<String> = reader
-            .headers()?
-            .iter()
-            .map(|h| h.to_string())
-            .collect();
+        let mut source = Self {
+            path: path.to_path_buf(),
+            headers,
+            cache: RowCache::new(),
+            reader: Some(reader),
+            reader_position: 0,
+            discovered_rows: 0,
+            eof_reached: false,
+        };
+        // Every source preloads a sample at open; it doubles as the content
+        // column widths are estimated from
+        source.read_forward(SAMPLE_ROWS);
 
-        // Sample rows to estimate column widths
-        let mut rows = Vec::new();
-        let mut eof_reached = false;
+        Ok(source)
+    }
 
-        for _ in 0..SAMPLE_ROWS {
+    /// Read up to `count` rows forward from the cursor into the cache.
+    fn read_forward(&mut self, count: usize) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        let mut loaded = false;
+
+        for _ in 0..count {
             match reader.records().next() {
                 Some(Ok(record)) => {
-                    rows.push(record.iter().map(CellValue::from).collect());
+                    self.cache
+                        .push(record.iter().map(CellValue::from).collect());
                 }
-                Some(Err(e)) => return Err(Box::new(e)),
+                // A record that will not parse still occupies its line, so it
+                // takes up a row here too: dropping it would shift every row
+                // below it and make row numbers disagree with the file
+                Some(Err(e)) => {
+                    tracing::warn!(%e, position = self.reader_position, "undecodable csv record, showing an error row");
+                    self.cache.push(error_row(self.headers.len()));
+                }
                 None => {
-                    eof_reached = true;
+                    self.eof_reached = true;
+                    self.reader = None;
                     break;
+                }
+            }
+            self.reader_position += 1;
+            self.discovered_rows = self.discovered_rows.max(self.reader_position);
+            loaded = true;
+        }
+
+        loaded
+    }
+
+    /// Put the cursor on `row` and start a fresh window there.
+    ///
+    /// Going back means opening the file again and reading past everything
+    /// before `row` — the price of a format with no index, paid only when
+    /// the user scrolls behind what the cache still holds.
+    fn seek_to(&mut self, row: usize) {
+        if row < self.reader_position {
+            match open(&self.path) {
+                Ok(reader) => {
+                    self.reader = Some(reader);
+                    self.reader_position = 0;
+                }
+                // Leaves the cache where it is: showing the rows already read
+                // beats emptying the table because the file moved
+                Err(e) => {
+                    tracing::warn!(%e, "cannot reopen the csv file to scroll back");
+                    return;
                 }
             }
         }
 
-        Ok(Self {
-            headers,
-            rows,
-            reader: if eof_reached { None } else { Some(reader) },
-            eof_reached,
-        })
+        self.skip_to(row);
+        self.cache.replace(self.reader_position, Vec::new());
+    }
+
+    /// Read and drop rows until the cursor reaches `row`.
+    fn skip_to(&mut self, row: usize) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        while self.reader_position < row {
+            match reader.records().next() {
+                Some(_) => self.reader_position += 1,
+                None => {
+                    self.eof_reached = true;
+                    self.reader = None;
+                    break;
+                }
+            }
+        }
+        self.discovered_rows = self.discovered_rows.max(self.reader_position);
     }
 }
 
@@ -59,48 +148,48 @@ impl DataSource for CsvDataSource {
     }
 
     fn get_row(&self, index: usize) -> Option<&Row> {
-        self.rows.get(index)
+        self.cache.get(index)
     }
 
     fn known_row_count(&self) -> usize {
-        self.rows.len()
+        self.discovered_rows
     }
 
     fn is_eof(&self) -> bool {
         self.eof_reached
     }
 
-    fn ensure_rows_loaded(&mut self, _from: usize, up_to: usize) -> bool {
-        if self.eof_reached || up_to <= self.rows.len() {
+    fn ensure_rows_loaded(&mut self, from: usize, up_to: usize) -> bool {
+        // Once the end is known the total is final, so a request past it is
+        // satisfied by the cached tail — callers routinely ask beyond the end
+        let up_to = if self.eof_reached {
+            up_to.min(self.discovered_rows)
+        } else {
+            up_to
+        };
+
+        if self.cache.covers(from, up_to) {
             return false;
         }
 
-        let reader = match self.reader.as_mut() {
-            Some(r) => r,
-            None => return false,
-        };
-
-        let rows_to_load = (up_to - self.rows.len()).max(LOAD_BATCH_SIZE);
-        let mut loaded = false;
-
-        for _ in 0..rows_to_load {
-            match reader.records().next() {
-                Some(Ok(record)) => {
-                    let row: Row = record.iter().map(CellValue::from).collect();
-                    self.rows.push(row);
-                    loaded = true;
-                }
-                Some(Err(_)) => {
-                    continue;
-                }
-                None => {
-                    self.eof_reached = true;
-                    self.reader = None;
-                    break;
-                }
-            }
+        // The cursor reads forward only, so a window that does not continue
+        // the cached one has to be reached by seeking to it
+        if from < self.cache.start() || from > self.reader_position {
+            tracing::debug!(
+                from,
+                up_to,
+                cache_start = self.cache.start(),
+                reader_pos = self.reader_position,
+                "ensure_rows_loaded: seeking"
+            );
+            self.seek_to(from);
         }
 
+        let count = up_to
+            .saturating_sub(self.reader_position)
+            .max(READ_AHEAD_ROWS);
+        let loaded = self.read_forward(count);
+        self.cache.evict_to_limit(MAX_CACHE_ROWS, from);
         loaded
     }
 }
@@ -213,6 +302,96 @@ mod tests {
         // Should return false - nothing to load
         let loaded = source.ensure_rows_loaded(0, 10);
         assert!(!loaded);
+    }
+
+    #[test]
+    fn test_a_malformed_record_keeps_its_row() {
+        // A record with more fields than the header is one csv rejects
+        let csv = create_test_csv("a,b\n1,2\n3,4,5\n6,7\n");
+        let source = CsvDataSource::new(csv.path()).unwrap();
+
+        assert_eq!(source.known_row_count(), 3);
+        assert_eq!(source.get_row(1).unwrap()[0].to_string(), "<decode error>");
+        // The row below keeps its place instead of sliding up into the gap
+        assert_eq!(source.get_row(2), Some(&vec!["6".into(), "7".into()]));
+    }
+
+    #[test]
+    fn test_a_malformed_record_in_the_sample_still_opens_the_file() {
+        // Which records land in the opening sample is an accident of where
+        // the damage is; it must not decide whether the file opens at all
+        let csv = create_test_csv("a,b\n1,2,3\n4,5\n");
+        let source = CsvDataSource::new(csv.path()).unwrap();
+
+        assert_eq!(source.known_row_count(), 2);
+        assert_eq!(source.get_row(1), Some(&vec!["4".into(), "5".into()]));
+    }
+
+    #[test]
+    fn test_scrolling_back_past_the_window_rereads_the_file() {
+        let mut content = String::from("n\n");
+        for i in 0..300 {
+            content.push_str(&format!("{}\n", i));
+        }
+        let csv = create_test_csv(&content);
+        let mut source = CsvDataSource::new(csv.path()).unwrap();
+
+        // Jumping ahead moves the window; the rows behind it are let go
+        source.ensure_rows_loaded(200, 210);
+        assert_eq!(source.get_row(200), Some(&vec!["200".into()]));
+        assert!(source.get_row(0).is_none());
+
+        // Coming back opens the file again — the only way back for a cursor
+        // that reads forward only
+        source.ensure_rows_loaded(0, 10);
+        assert_eq!(source.get_row(0), Some(&vec!["0".into()]));
+        assert_eq!(source.known_row_count(), 300);
+        assert!(source.is_eof());
+    }
+
+    #[test]
+    fn test_scanning_to_the_end_does_not_keep_the_whole_file() {
+        // The End key's scan, as the app runs it: read forward until the
+        // file is exhausted. Holding every row it passed is how a viewer of
+        // a file larger than memory dies partway through
+        let mut content = String::from("n\n");
+        for i in 0..120_000 {
+            content.push_str(&format!("{}\n", i));
+        }
+        let csv = create_test_csv(&content);
+        let mut source = CsvDataSource::new(csv.path()).unwrap();
+
+        while !source.is_eof() {
+            let known = source.known_row_count();
+            source.ensure_rows_loaded(known, known + 10_000);
+        }
+
+        assert_eq!(source.known_row_count(), 120_000);
+        assert!(
+            source.cache.len() <= MAX_CACHE_ROWS,
+            "cache held {} rows",
+            source.cache.len()
+        );
+        // The tail is what the viewport lands on, and it is still there
+        assert_eq!(source.get_row(119_999), Some(&vec!["119999".into()]));
+    }
+
+    #[test]
+    fn test_a_row_count_once_discovered_is_not_forgotten() {
+        let mut content = String::from("n\n");
+        for i in 0..150 {
+            content.push_str(&format!("{}\n", i));
+        }
+        let csv = create_test_csv(&content);
+        let mut source = CsvDataSource::new(csv.path()).unwrap();
+
+        source.ensure_rows_loaded(0, 1000);
+        assert_eq!(source.known_row_count(), 150);
+
+        // Re-reading from the top puts the cursor back to zero; what the
+        // file was found to hold does not go back with it
+        source.ensure_rows_loaded(0, 10);
+        assert_eq!(source.known_row_count(), 150);
     }
 
     #[test]

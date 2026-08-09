@@ -1,6 +1,6 @@
 use crate::cell::{error_row, CellBytes, CellValue, IntWidth, Row};
 use crate::columns::SAMPLE_ROWS;
-use crate::data_source::{CellContent, CellReader, DataSource};
+use crate::data_source::{CellContent, CellExtent, CellReader, DataSource};
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, RecordBatch, UInt64Array,
@@ -270,7 +270,7 @@ struct ParquetCellReader {
 }
 
 impl ParquetCellReader {
-    fn read_content(self) -> Result<Option<CellContent>, ParquetError> {
+    fn read_content(self, extent: CellExtent) -> Result<Option<CellContent>, ParquetError> {
         let mut reader = ParquetRecordBatchReaderBuilder::new_with_metadata(self.file, self.metadata)
             .with_row_groups(self.row_groups)
             .with_row_selection(self.selection)
@@ -286,13 +286,15 @@ impl ParquetCellReader {
 
         let options = FormatOptions::default();
         let formatter = CellFormatter::new(column, &options)?;
-        Ok(formatter.binary_value(0).map(CellContent::from_slice))
+        Ok(formatter
+            .binary_value(0)
+            .map(|bytes| CellContent::from_slice(bytes, extent)))
     }
 }
 
 impl CellReader for ParquetCellReader {
-    fn read(self: Box<Self>) -> Option<CellContent> {
-        match self.read_content() {
+    fn read(self: Box<Self>, extent: CellExtent) -> Option<CellContent> {
+        match self.read_content(extent) {
             Ok(content) => content,
             Err(e) => {
                 tracing::warn!(%e, "failed to read parquet cell content");
@@ -624,7 +626,7 @@ mod tests {
     fn cell_bytes(source: &ParquetDataSource, row: usize, column: usize) -> Option<Vec<u8>> {
         source
             .cell_reader(row, column)
-            .and_then(|reader| reader.read())
+            .and_then(|reader| reader.read(CellExtent::Whole))
             .map(|content| content.bytes)
     }
 

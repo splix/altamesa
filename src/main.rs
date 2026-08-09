@@ -2,6 +2,7 @@ mod avro_source;
 mod cell;
 mod cell_detail;
 mod cell_menu;
+mod cell_save;
 mod columns;
 mod csv_source;
 mod data_source;
@@ -15,9 +16,10 @@ use avro_source::AvroDataSource;
 use cell::{CellRef, Row};
 use cell_detail::{CellDetail, DetailMessage};
 use cell_menu::CellMenu;
+use cell_save::SaveSource;
 use columns::{Columns, SAMPLE_ROWS};
 use csv_source::CsvDataSource;
-use data_source::TableData;
+use data_source::{CellExtent, SharedSource, TableData};
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key};
 use iced::widget::scrollable::Viewport;
@@ -64,6 +66,21 @@ pub enum LoadRequest {
     ScanToEnd { visible_count: usize },
 }
 
+impl LoadRequest {
+    /// Which of two queued requests to keep — only one waits at a time.
+    ///
+    /// A scan to the end subsumes any row window: it ends by loading the last
+    /// screenful, which is where the view is headed anyway. The other way
+    /// round, the End key would be dropped by whatever scroll event landed
+    /// next, and the user would see nothing happen at all.
+    fn or_pending(self, pending: Option<Self>) -> Self {
+        match pending {
+            Some(scan @ Self::ScanToEnd { .. }) => scan,
+            _ => self,
+        }
+    }
+}
+
 /// What the worker learned while loading; refreshes the UI-side snapshot
 /// of the source's counters.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +113,11 @@ pub enum Message {
     OpenDetail(CellRef),
     /// Something happened in one of the detail windows.
     Detail(window::Id, DetailMessage),
+    /// Write the cell a detail window shows to a file of the user's choosing.
+    ///
+    /// Not a [`DetailMessage`]: the value may have to be read from the data
+    /// source, which the window does not hold and should not.
+    SaveCell(window::Id),
     /// A window was closed; the main window closing exits the app.
     WindowClosed(window::Id),
     /// Right-click on a cell. The payload is the cell, None when it has
@@ -118,7 +140,7 @@ struct App {
     details: HashMap<window::Id, CellDetail>,
     /// Shared with the load worker. The UI thread only ever try-locks it,
     /// so a slow load (e.g. from a remote file) can never freeze rendering.
-    data_source: Option<Arc<Mutex<Box<dyn TableData>>>>,
+    data_source: Option<SharedSource>,
     /// Snapshot taken at open; headers never change afterwards, so the
     /// view renders them without touching the data-source lock.
     headers: Vec<String>,
@@ -330,17 +352,19 @@ impl App {
                     size,
                     ..window::Settings::default()
                 });
-                self.details.insert(window, CellDetail::new(&cell.value));
                 let open = open.map(|_| Message::NoOp);
+                let (row, column, needs_read) = (cell.row, cell.column, cell.value.needs_full_read());
+                self.details.insert(window, CellDetail::new(cell));
 
                 // The window opens right away and fills in when the bytes
                 // arrive; a blob can take a while to reach the disk and back
-                if cell.value.needs_full_read() {
-                    Task::batch([open, self.read_cell(window, cell.row, cell.column)])
+                if needs_read {
+                    Task::batch([open, self.read_cell(window, row, column)])
                 } else {
                     open
                 }
             }
+            Message::SaveCell(window) => self.save_cell(window),
             // The window may already be closed, and a load that finishes
             // after it then has nothing to report to
             Message::Detail(window, message) => match self.details.get_mut(&window) {
@@ -359,15 +383,32 @@ impl App {
             }
             Message::Loaded(outcome) => {
                 self.loading = false;
+                // A count that grew re-scales the scroll strip, so the pixel
+                // the scrollbar sits at no longer means the row it did
+                let rescaled = self.total_rows != outcome.total_rows;
                 self.total_rows = outcome.total_rows;
                 self.is_eof = outcome.is_eof;
-                if let LoadRequest::ScanToEnd { visible_count } = outcome.request {
+
+                // The scan to the end is the one thing that moves the view on
+                // its own, so the scrollbar has to be sent after it
+                let jumped = if let LoadRequest::ScanToEnd { visible_count } = outcome.request {
                     self.scroll_offset = outcome.total_rows.saturating_sub(visible_count / 2);
+                    true
+                } else {
+                    false
+                };
+
+                let mut tasks = Vec::new();
+                if rescaled || jumped {
+                    tasks.push(virtual_table::scroll_to_row(
+                        self.scroll_offset,
+                        self.total_rows,
+                    ));
                 }
-                match self.pending_load.take() {
-                    Some(request) => self.request_load(request),
-                    None => Task::none(),
+                if let Some(request) = self.pending_load.take() {
+                    tasks.push(self.request_load(request));
                 }
+                Task::batch(tasks)
             }
             Message::NoOp => Task::none(),
         }
@@ -380,7 +421,7 @@ impl App {
             return Task::none();
         };
         if self.loading {
-            self.pending_load = Some(request);
+            self.pending_load = Some(request.or_pending(self.pending_load.take()));
             return Task::none();
         }
         self.loading = true;
@@ -395,13 +436,10 @@ impl App {
         )
     }
 
-    /// Read one cell's full content for a detail window.
+    /// Read one cell's content for a detail window.
     ///
     /// Runs on a blocking worker, like row loading: a blob read can take as
-    /// long as a decode and neither may happen on the UI thread. Unlike a
-    /// row load it holds the source only long enough to say where the value
-    /// lives — the read itself runs detached, so the table keeps rendering
-    /// and keeps loading rows while a gigabyte comes off disk.
+    /// long as a decode and neither may happen on the UI thread.
     fn read_cell(&self, window: window::Id, row: usize, column: usize) -> Task<Message> {
         let Some(data) = &self.data_source else {
             return Task::none();
@@ -410,16 +448,39 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let reader = data
-                        .lock()
-                        .expect("data source lock poisoned")
-                        .cell_reader(row, column);
-                    reader?.read().map(std::sync::Arc::new)
+                    data_source::read_cell(&data, row, column, CellExtent::Viewable).map(Arc::new)
                 })
                 .await
                 .expect("cell read worker panicked")
             },
             move |content| Message::Detail(window, DetailMessage::Loaded(content)),
+        )
+    }
+
+    /// Write the cell a detail window shows to a file the user picks.
+    ///
+    /// The value is taken from wherever it is whole — the row itself, or the
+    /// file for a blob the cache kept only the size of — never from the
+    /// window, which holds no more than it can display.
+    fn save_cell(&mut self, window: window::Id) -> Task<Message> {
+        let Some(detail) = self.details.get_mut(&window) else {
+            return Task::none();
+        };
+        let cell = detail.cell().clone();
+        detail.saving();
+
+        let source = match &self.data_source {
+            Some(data) if cell.value.needs_full_read() => SaveSource::Cell {
+                data: Arc::clone(data),
+                row: cell.row,
+                column: cell.column,
+            },
+            _ => SaveSource::Value(cell.value.file_bytes().into_owned()),
+        };
+
+        Task::perform(
+            cell_save::save(source, cell_save::suggested_name(&self.file_name, &cell)),
+            move |outcome| Message::Detail(window, DetailMessage::Saved(outcome)),
         )
     }
 
@@ -598,6 +659,33 @@ mod tests {
     }
 
     #[test]
+    fn test_a_queued_scan_to_end_survives_newer_scrolling() {
+        let scan = LoadRequest::ScanToEnd { visible_count: 30 };
+        let rows = LoadRequest::Rows { from: 0, up_to: 50 };
+
+        // The End key waits behind the load in flight; a scroll event that
+        // arrives meanwhile must not erase it
+        assert!(matches!(
+            rows.or_pending(Some(scan)),
+            LoadRequest::ScanToEnd { .. }
+        ));
+        assert!(matches!(
+            scan.or_pending(Some(rows)),
+            LoadRequest::ScanToEnd { .. }
+        ));
+
+        // Anything else, the newer request wins: it is where the view is now
+        assert!(matches!(
+            rows.or_pending(Some(LoadRequest::Rows { from: 900, up_to: 950 })),
+            LoadRequest::Rows { from: 0, .. }
+        ));
+        assert!(matches!(
+            rows.or_pending(None),
+            LoadRequest::Rows { from: 0, .. }
+        ));
+    }
+
+    #[test]
     fn test_escape_closes_cell_menu_in_main_window() {
         let mut app = app_with_open_menu();
         let main_window = app.main_window;
@@ -613,7 +701,11 @@ mod tests {
         let detail = window::Id::unique();
         app.details.insert(
             detail,
-            CellDetail::new(&CellValue::from("value")),
+            CellDetail::new(CellRef {
+                row: 0,
+                column: 0,
+                value: CellValue::from("value"),
+            }),
         );
 
         // The detail window closes asynchronously; what matters here is that

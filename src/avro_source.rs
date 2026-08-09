@@ -1,6 +1,6 @@
 use crate::cell::{error_row, CellBytes, CellValue, Row};
 use crate::columns::SAMPLE_ROWS;
-use crate::data_source::{CellContent, CellReader, DataSource};
+use crate::data_source::{CellContent, CellExtent, CellReader, DataSource};
 use crate::row_cache::{RowCache, READ_AHEAD_ROWS};
 use apache_avro::types::Value;
 use apache_avro::{BlockPosition, Reader};
@@ -46,7 +46,14 @@ impl AvroDataSource {
                     track_new_block(&reader, &mut block_index, &mut total_indexed_rows);
                     rows.push(avro_value_to_row(&value, &headers));
                 }
-                Some(Err(e)) => return Err(Box::new(e)),
+                // As in read_forward: a record that will not decode keeps its
+                // place. Refusing to open the file over it would hide every
+                // intact record behind one bad one, and which records fall in
+                // the opening sample is an accident of where the damage is
+                Some(Err(e)) => {
+                    tracing::warn!(%e, position = rows.len(), "undecodable avro record, showing an error row");
+                    rows.push(error_row(headers.len()));
+                }
                 None => {
                     eof_reached = true;
                     break;
@@ -487,7 +494,7 @@ struct AvroCellReader {
 }
 
 impl CellReader for AvroCellReader {
-    fn read(self: Box<Self>) -> Option<CellContent> {
+    fn read(self: Box<Self>, extent: CellExtent) -> Option<CellContent> {
         let file = File::open(&self.path).ok()?;
         let mut reader = Reader::new(BufReader::new(file)).ok()?;
         reader.seek_to_block(self.block_offset).ok()?;
@@ -497,7 +504,7 @@ impl CellReader for AvroCellReader {
             let _skipped = reader.next()?;
         }
         let record = reader.next()?.ok()?;
-        field_bytes(record, &self.field).map(CellContent::capped)
+        field_bytes(record, &self.field).map(|bytes| CellContent::from_vec(bytes, extent))
     }
 }
 
@@ -837,7 +844,7 @@ mod tests {
     fn cell_bytes(source: &AvroDataSource, row: usize, column: usize) -> Option<Vec<u8>> {
         source
             .cell_reader(row, column)
-            .and_then(|reader| reader.read())
+            .and_then(|reader| reader.read(CellExtent::Whole))
             .map(|content| content.bytes)
     }
 
@@ -913,11 +920,18 @@ mod tests {
 
     const DAMAGED_BLOCK_SIZE: usize = 10;
 
-    /// A blob file with its tail damaged: the records in one late block no
-    /// longer decode, while the block header still promises them. The damage
-    /// has to fall past the rows read at open, which are decoded eagerly and
-    /// would fail the open itself.
+    /// A blob file damaged at seven tenths in: past the rows read at open,
+    /// so the damage is met while scrolling.
     fn damaged_blob_file() -> NamedTempFile {
+        damaged_blob_file_at(7)
+    }
+
+    /// A blob file with one block damaged: its records no longer decode,
+    /// while the block header still promises them. `tenths` says how far
+    /// into the file the damage falls, which decides whether the opening
+    /// sample runs into it — and whether it lands on record framing at all,
+    /// since bytes overwritten inside a blob's payload still decode.
+    fn damaged_blob_file_at(tenths: u64) -> NamedTempFile {
         let schema = r#"
         {
             "type": "record",
@@ -940,7 +954,7 @@ mod tests {
 
         let length = file.as_file().metadata().unwrap().len();
         let handle = file.as_file_mut();
-        handle.seek(SeekFrom::Start(length * 7 / 10)).unwrap();
+        handle.seek(SeekFrom::Start(length * tenths / 10)).unwrap();
         handle.write_all(&[0xff; 8]).unwrap();
         handle.flush().unwrap();
         file
@@ -955,6 +969,19 @@ mod tests {
                     .is_some_and(|cells| cells[0].to_string() == "<decode error>")
             })
             .expect("the file was supposed to be damaged")
+    }
+
+    #[test]
+    fn test_damage_in_the_opening_sample_still_opens_the_file() {
+        // Four tenths in, which is inside the rows the open decodes eagerly.
+        // Refusing to open here would hide every intact record in the file
+        // behind one bad one, and where the damage falls is an accident
+        let file = damaged_blob_file_at(4);
+        let source = AvroDataSource::new(file.path()).expect("the file must still open");
+
+        assert!(first_damaged_row(&source) < SAMPLE_ROWS);
+        // Everything the sample read before the damage is intact
+        assert_eq!(source.get_row(0).unwrap()[0].to_string(), "Name0");
     }
 
     #[test]
@@ -1008,3 +1035,4 @@ mod tests {
         assert_eq!(source.reader_position, position);
     }
 }
+

@@ -15,6 +15,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 apache-avro = { git = "https://github.com/splix/avro-rs.git", branch = "feat/reader-seek", features = ["snappy", "zstandard"] }
 arrow = { version = "56", default-features = false }
 parquet = { version = "56", features = ["arrow"] }
+# Native open/save dialogs; iced has none of its own
+rfd = "0.17"
 
 [dev-dependencies]
 tempfile = "3"

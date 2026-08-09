@@ -6,9 +6,10 @@ use iced::mouse::Cursor;
 use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced::widget::scrollable::{Direction, Scrollbar, Viewport};
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, mouse_area, scrollable, text, Action, Column, Row};
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::widget::{column, container, mouse_area, scrollable, text, Action, Column, Id, Row};
 use iced::alignment::{Horizontal, Vertical};
-use iced::{Background, Border, Color, Element, Event, Fill, Font, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Background, Border, Color, Element, Event, Fill, Font, Length, Point, Rectangle, Renderer, Size, Task, Theme};
 
 pub const ROW_HEIGHT: f32 = 24.0;
 const HEADER_HEIGHT: f32 = 28.0;
@@ -18,6 +19,30 @@ const RESIZE_HANDLE_WIDTH: f32 = 8.0; // Width of the resize hit area
 /// The table's scroll strip: one row per table row.
 fn scroll(total_rows: usize) -> VirtualScroll {
     VirtualScroll::new(ROW_HEIGHT, total_rows)
+}
+
+/// The vertical scrollable, named so the app can move it.
+fn scroll_id() -> Id {
+    Id::new("table-rows")
+}
+
+/// Put the scrollable back on `row`.
+///
+/// The strip maps pixels to rows through the row count, so a count that grows
+/// — every source that only learns its size by reading — quietly re-points a
+/// standing pixel offset at a different row. Re-anchoring keeps the row the
+/// user is looking at under them, and is also how a jump to the end (which
+/// moves the row, not the scrollbar) reaches the scrollbar.
+pub fn scroll_to_row(row: usize, total_rows: usize) -> Task<Message> {
+    operation::scroll_to(
+        scroll_id(),
+        // The horizontal position is the outer scrollable's and none of
+        // this one's business
+        AbsoluteOffset {
+            x: None,
+            y: Some(scroll(total_rows).offset_of(row)),
+        },
+    )
 }
 
 /// Calculates the number of visible rows based on viewport height
@@ -40,9 +65,8 @@ pub fn view(
     // Calculate total table width
     let table_width: f32 = column_widths.iter().sum();
 
-    // Calculate total content height for virtual scrolling (data rows only)
     let data_area_height = viewport_height - HEADER_HEIGHT - 20.0; // subtract header and padding
-    let total_content_height = scroll(total_rows).height();
+    let strip = scroll(total_rows);
 
     // Build header row with resize handles
     let header_row = build_header_row(headers, column_widths, resize_state);
@@ -51,34 +75,34 @@ pub fn view(
     let visible_count = visible_row_count(viewport_height);
     let start_row = scroll_offset.min(total_rows);
     let end_row = (start_row + visible_count).min(total_rows);
+    let rendered = end_row - start_row;
 
     // Build data rows
     let data_rows = build_data_rows(rows, start_row, end_row, column_widths);
 
-    // Add top padding to position rows correctly based on scroll offset
-    let top_padding = scroll(total_rows).offset_of(scroll_offset);
-
-    // Create a spacer for the content above visible rows
+    // The strip above and below the rendered rows. Both come from
+    // VirtualScroll: past ~350k rows the strip is compressed, so the space
+    // below has to be measured on the strip rather than as the leftover of
+    // subtracting the rows' real height from it — that leftover is short by
+    // the compression and pushes the last rows out of reach.
     let top_spacer = container(text(""))
-        .height(Length::Fixed(top_padding))
+        .height(Length::Fixed(strip.offset_of(start_row)))
         .width(Length::Fixed(table_width));
 
-    // Create a spacer for the content below visible rows
-    let rendered_height = end_row.saturating_sub(start_row) as f32 * ROW_HEIGHT;
-    let bottom_padding = (total_content_height - top_padding - rendered_height).max(0.0);
     let bottom_spacer = container(text(""))
-        .height(Length::Fixed(bottom_padding))
+        .height(Length::Fixed(strip.space_after(start_row, rendered)))
         .width(Length::Fixed(table_width));
 
     // Data rows with spacers for virtual scrolling (vertical only)
     let data_content: Element<'static, Message> = column![top_spacer, data_rows, bottom_spacer]
         .spacing(0)
         .width(Length::Fixed(table_width))
-        .height(Length::Fixed(total_content_height))
+        .height(Length::Fixed(strip.content_height(start_row, rendered)))
         .into();
 
     // Vertical scrollable for data rows only
     let vertical_scroll = scrollable(data_content)
+        .id(scroll_id())
         .direction(Direction::Vertical(Scrollbar::default()))
         .on_scroll(|viewport| Message::ScrollTo(viewport))
         .width(Length::Fixed(table_width))
