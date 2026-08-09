@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
 /// Byte arrays up to this length render as hex, so standard fixed-size
 /// values — hashes (SHA-256 is 32 bytes), UUIDs, addresses — stay readable.
@@ -26,7 +27,10 @@ pub enum CellValue {
     /// Kept per cell, not per row: sources that store columns in separate
     /// locations can deliver a row before all of its cells.
     Pending,
-    Text(String),
+    /// Shared, not owned: a row is cloned to reach the view on every frame,
+    /// and a text cell can hold a megabyte the table shows sixty characters
+    /// of. Copying that per frame is what makes a table stop scrolling.
+    Text(Arc<str>),
     Number(Number),
     Bytes(CellBytes),
 }
@@ -213,6 +217,7 @@ impl CellValue {
             // Only the size survived the cache; the content has to be read
             // from the file before there is anything to show
             Self::Bytes(CellBytes::Size(_)) => Cow::Owned(Vec::new()),
+            Self::Text(text) => Cow::Borrowed(text.as_bytes()),
             Self::Number(number) => Cow::Owned(number.to_be_bytes()),
             other => Cow::Owned(other.to_string().into_bytes()),
         }
@@ -283,13 +288,13 @@ impl fmt::Display for CellBytes {
 
 impl From<&str> for CellValue {
     fn from(value: &str) -> Self {
-        Self::Text(value.to_string())
+        Self::Text(Arc::from(value))
     }
 }
 
 impl From<String> for CellValue {
     fn from(value: String) -> Self {
-        Self::Text(value)
+        Self::Text(Arc::from(value))
     }
 }
 

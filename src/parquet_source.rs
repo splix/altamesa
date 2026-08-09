@@ -14,6 +14,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
+use std::fmt::Write;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
@@ -324,8 +325,12 @@ fn append_batch(batch: &RecordBatch, rows: &mut Vec<Row>) -> Result<(), ArrowErr
         .map(|column| CellFormatter::new(column, &options))
         .collect::<Result<_, _>>()?;
 
+    // One buffer for the whole batch: the columns that render through
+    // Display would otherwise allocate a String per cell, only to copy it
+    // into the cell and drop it
+    let mut text = String::new();
     for row in 0..batch.num_rows() {
-        rows.push(formatters.iter().map(|f| f.cell(row)).collect());
+        rows.push(formatters.iter().map(|f| f.cell(row, &mut text)).collect());
     }
 
     Ok(())
@@ -409,7 +414,9 @@ impl<'a> CellFormatter<'a> {
         }
     }
 
-    fn cell(&self, row: usize) -> CellValue {
+    /// `text` is scratch the caller reuses across the batch; see
+    /// [`append_batch`].
+    fn cell(&self, row: usize, text: &mut String) -> CellValue {
         match self {
             Self::Binary { .. } => match self.binary_value(row) {
                 Some(bytes) => CellValue::Bytes(CellBytes::from(bytes)),
@@ -423,7 +430,9 @@ impl<'a> CellFormatter<'a> {
                 if column.is_null(row) {
                     CellValue::Empty
                 } else {
-                    formatter.value(row).to_string().into()
+                    text.clear();
+                    let _ = write!(text, "{}", formatter.value(row));
+                    CellValue::from(text.as_str())
                 }
             }
         }

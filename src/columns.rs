@@ -11,10 +11,15 @@ pub const SAMPLE_ROWS: usize = 100;
 const CHAR_WIDTH: f32 = 8.0;
 const CELL_PADDING: f32 = 16.0;
 
+/// Narrowest a character gets at the table's text size: an 'i', a dot or a
+/// space in the default face. Deliberately under the truth, since the only
+/// use of it is a bound that must never cut a value the column had room for.
+const NARROWEST_CHAR_WIDTH: f32 = 3.0;
+
 /// Characters a cell can possibly show: the widest a column is allowed to
-/// be, at a generously narrow character. Everything past this is clipped, so
-/// rendering or measuring it is work nobody sees.
-pub const MAX_CELL_CHARS: usize = (MAX_COLUMN_WIDTH / 4.0) as usize;
+/// be, at the narrowest a character gets. Everything past this is clipped,
+/// so rendering or measuring it is work nobody sees.
+pub const MAX_CELL_CHARS: usize = (MAX_COLUMN_WIDTH / NARROWEST_CHAR_WIDTH) as usize;
 
 /// Manages column widths for table display.
 /// Supports proportional resizing while respecting min/max bounds.

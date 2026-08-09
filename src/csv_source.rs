@@ -106,6 +106,22 @@ impl CsvDataSource {
         loaded
     }
 
+    /// Where to put the cursor to serve a window starting at `row`.
+    ///
+    /// Reaching back costs nothing when the cursor has to go back anyway —
+    /// that pass over the file is already being paid, and starting it a
+    /// little earlier spares the next step upward the same trip. Reaching
+    /// back past the cursor on a *forward* jump would turn a short skip into
+    /// that whole pass, so the cursor is where the reach stops.
+    fn seek_target(&self, row: usize) -> usize {
+        let behind = row.saturating_sub(READ_BEHIND_ROWS);
+        if row < self.reader_position {
+            behind
+        } else {
+            behind.max(self.reader_position)
+        }
+    }
+
     /// Put the cursor on `row` and start a fresh window there.
     ///
     /// Going back means opening the file again and reading past everything
@@ -190,7 +206,7 @@ impl DataSource for CsvDataSource {
                 reader_pos = self.reader_position,
                 "ensure_rows_loaded: seeking"
             );
-            self.seek_to(from.saturating_sub(READ_BEHIND_ROWS));
+            self.seek_to(self.seek_target(from));
         }
 
         let count = up_to
@@ -359,6 +375,49 @@ mod tests {
         source.ensure_rows_loaded(0, 40);
         assert_eq!(source.get_row(0), Some(&vec!["0".into()]));
         // What the pass over the file found stands, even from the top again
+        assert_eq!(source.known_row_count(), 20_000);
+    }
+
+    #[test]
+    fn test_a_short_forward_jump_does_not_send_the_reader_back() {
+        let csv = numbered_csv(20_000);
+        let mut source = CsvDataSource::new(csv.path()).unwrap();
+        source.ensure_rows_loaded(0, 5_000);
+        let cursor = source.reader_position;
+
+        // Reaching back for a window just past the cursor would put the
+        // cursor behind itself — and going back means reading the whole file
+        // again, which is what a forward jump is trying to avoid
+        source.ensure_rows_loaded(cursor + 100, cursor + 140);
+
+        assert!(
+            source.cache.start() >= cursor,
+            "window started at {}, behind the cursor at {}",
+            source.cache.start(),
+            cursor
+        );
+        assert_eq!(
+            source.get_row(cursor + 100),
+            Some(&vec![(cursor + 100).to_string().into()])
+        );
+    }
+
+    #[test]
+    fn test_the_end_of_the_file_stays_known_after_a_reopen() {
+        let csv = numbered_csv(20_000);
+        let mut source = CsvDataSource::new(csv.path()).unwrap();
+
+        while !source.is_eof() {
+            let known = source.known_row_count();
+            source.ensure_rows_loaded(known, known + 10_000);
+        }
+        assert_eq!(source.known_row_count(), 20_000);
+
+        // Scrolling back opens the file again; what it was found to hold is
+        // settled and does not become a lower bound once more
+        source.ensure_rows_loaded(0, 40);
+
+        assert!(source.is_eof());
         assert_eq!(source.known_row_count(), 20_000);
     }
 

@@ -1,13 +1,15 @@
 use crate::cell::{CellRef, CellValue};
 use crate::cell_save::{SaveError, SaveOutcome};
 use crate::data_source::{CellContent, CellExtent};
+use crate::hex_dump::LineWidth;
 use crate::virtual_scroll::VirtualScroll;
 use crate::{hex_dump, Message};
 use iced::alignment::{Horizontal, Vertical};
+use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{button, column, container, row, scrollable, text, Row};
-use iced::{window, Background, Border, Color, Element, Fill, Font, Length, Task, Theme};
+use iced::widget::{button, column, container, row, scrollable, text, Id, Row};
+use iced::{window, Background, Border, Color, Element, Fill, Font, Length, Size, Task, Theme};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,6 +25,17 @@ const ASSUMED_PANE_HEIGHT: f32 = 1200.0;
 /// Lines rendered past the viewport, so a scroll step never shows a gap
 /// before the next frame arrives.
 const LINE_BUFFER: usize = 4;
+
+/// Size the dump is set at.
+const DUMP_TEXT_SIZE: f32 = 13.0;
+
+/// Width of one dump character. Monospace faces sit near 0.6 em; this errs
+/// wide on purpose, so a window on the boundary between two line widths
+/// picks the narrower one instead of one that scrolls sideways.
+const CHAR_WIDTH: f32 = DUMP_TEXT_SIZE * 0.62;
+
+/// Width the dump loses to its padding and the scrollbar beside it.
+const PANE_CHROME: f32 = 40.0;
 
 /// Cap on what the Copy button puts on the clipboard. The pane itself shows
 /// everything it holds — but a clipboard is no place for a gigabyte.
@@ -130,6 +143,8 @@ pub struct CellDetail {
     first_line: usize,
     /// Height of the dump area, which is how many lines that is.
     pane_height: f32,
+    /// Bytes per dump line, as many as the window is wide enough for.
+    line_width: LineWidth,
     save: SaveState,
 }
 
@@ -155,6 +170,9 @@ impl CellDetail {
             cell,
             first_line: 0,
             pane_height: ASSUMED_PANE_HEIGHT,
+            // What detail windows are opened at fits the classic line, and
+            // the first resize brings whatever the window really got
+            line_width: LineWidth::CLASSIC,
             save: SaveState::Idle,
         }
     }
@@ -169,6 +187,46 @@ impl CellDetail {
     /// reports on it.
     pub fn saving(&mut self) {
         self.save = SaveState::Busy;
+    }
+
+    /// Lay the dump out for a window this size.
+    ///
+    /// A wider window fits more groups on a line, which is most of the reason
+    /// to widen one. The byte at the top of the pane is kept where it is:
+    /// that byte is what the user is reading, and at a new width it belongs
+    /// to a different line at a different place on the strip — which is why
+    /// the scrollbar has to be sent after it.
+    pub fn resized(&mut self, window: window::Id, size: Size) -> Task<Message> {
+        // The pane is never taller than the window it is in. The scrollable
+        // reports its real height on the next scroll; until then, rendering
+        // a few lines too many costs a string, while too few would leave a
+        // gap under the dump for as long as nobody scrolls
+        self.pane_height = size.height;
+
+        let width = LineWidth::fitting(dump_columns(size.width), self.len());
+        if width == self.line_width {
+            return Task::none();
+        }
+
+        let first_byte = self.first_line * self.line_width.bytes();
+        self.line_width = width;
+        self.first_line = first_byte / width.bytes();
+
+        operation::scroll_to(
+            dump_id(window),
+            AbsoluteOffset {
+                x: None,
+                y: Some(self.scroll(self.len()).offset_of(self.first_line)),
+            },
+        )
+    }
+
+    /// Bytes the dump has to show, zero until they arrive.
+    fn len(&self) -> usize {
+        match &self.dump {
+            Dump::Ready(content) => content.bytes.len(),
+            _ => 0,
+        }
     }
 
     pub fn update(&mut self, message: DetailMessage) -> Task<Message> {
@@ -212,7 +270,15 @@ impl CellDetail {
         match (self.tab, &self.dump) {
             (DetailTab::Text, _) => self.text.shown().map(clipped),
             (DetailTab::Hex, Dump::Ready(content)) => {
-                Some(hex_dump::dump(&content.bytes, MAX_CLIPBOARD_BYTES))
+                // The classic width, not the window's: a dump on the
+                // clipboard is compared against hexdump and xxd output, and
+                // one whose lines depend on how wide a window happened to be
+                // lines up with neither
+                Some(hex_dump::dump(
+                    &content.bytes,
+                    MAX_CLIPBOARD_BYTES,
+                    LineWidth::CLASSIC,
+                ))
             }
             (DetailTab::Hex, _) => None,
         }
@@ -344,14 +410,13 @@ impl CellDetail {
         let bytes = &content.bytes;
 
         let scroll = self.scroll(bytes.len());
-        let total_lines = hex_dump::line_count(bytes.len());
-        let first_line = self.first_line.min(total_lines.saturating_sub(1));
-        let rendered = self.visible_lines().min(total_lines - first_line.min(total_lines));
+        let total_lines = hex_dump::line_count(bytes.len(), self.line_width);
+        let (first_line, rendered) = self.block(total_lines);
 
         let dump = container(
-            text(hex_dump::lines(bytes, first_line, rendered))
+            text(hex_dump::lines(bytes, first_line, rendered, self.line_width))
                 .font(Font::MONOSPACE)
-                .size(13)
+                .size(DUMP_TEXT_SIZE)
                 // Wrapping would fold a dump line in half and destroy the
                 // column alignment that makes it readable
                 .wrapping(Wrapping::None)
@@ -367,8 +432,9 @@ impl CellDetail {
         .height(Length::Fixed(scroll.content_height(first_line, rendered)));
 
         scrollable(lines)
-            // A dump line is wider than the window, so it scrolls sideways
-            // rather than being rewrapped
+            .id(dump_id(window))
+            // A line still overflows a window too narrow for even the
+            // classic width, so it scrolls sideways rather than rewrapping
             .direction(Direction::Both {
                 vertical: Scrollbar::default(),
                 horizontal: Scrollbar::default(),
@@ -390,11 +456,28 @@ impl CellDetail {
     }
 
     fn scroll(&self, len: usize) -> VirtualScroll {
-        VirtualScroll::new(LINE_HEIGHT, hex_dump::line_count(len))
+        VirtualScroll::new(LINE_HEIGHT, hex_dump::line_count(len, self.line_width))
     }
 
     fn visible_lines(&self) -> usize {
         ((self.pane_height / LINE_HEIGHT).ceil() as usize).max(1) + LINE_BUFFER
+    }
+
+    /// The run of lines the pane renders: where it starts, and how many.
+    ///
+    /// Aligned to half a screen rather than to the line at the very top, so
+    /// scrolling within it leaves the pane's text byte for byte what it was.
+    /// Text that has not changed is text the renderer does not shape again,
+    /// and shaping a screenful of dump on every scroll event is what makes a
+    /// wide window crawl. Crossing into the next half screen is the one
+    /// frame that pays for it.
+    fn block(&self, total_lines: usize) -> (usize, usize) {
+        let visible = self.visible_lines();
+        let step = (visible / 2).max(1);
+        let start = (self.first_line / step * step).min(total_lines.saturating_sub(1));
+        // Half a screen of slack past the viewport, wherever in the block
+        // the viewport currently sits
+        (start, (visible + step).min(total_lines - start))
     }
 
     fn can_copy(&self) -> bool {
@@ -462,6 +545,18 @@ fn spacer(height: f32) -> Element<'static, Message> {
     container(text("")).height(Length::Fixed(height)).into()
 }
 
+/// The dump pane of one window, named so a resize can move it. Detail
+/// windows are all built from the same view, so the name has to carry the
+/// window with it or a resize would scroll every open dump.
+fn dump_id(window: window::Id) -> Id {
+    Id::from(format!("cell-dump-{:?}", window))
+}
+
+/// Dump characters a window this wide has room for.
+fn dump_columns(window_width: f32) -> usize {
+    ((window_width - PANE_CHROME).max(0.0) / CHAR_WIDTH) as usize
+}
+
 /// A line about the value rather than the value itself, across the top of
 /// the window where it cannot be missed.
 fn notice(message: String) -> Element<'static, Message> {
@@ -520,6 +615,15 @@ mod tests {
             column: 0,
             value,
         })
+    }
+
+    /// Scroll the dump so `line` is the first one on screen.
+    fn scroll_to_line(detail: &mut CellDetail, line: usize) {
+        let offset = detail.scroll(detail.len()).offset_of(line);
+        let _ = detail.update(DetailMessage::Scrolled {
+            offset,
+            pane_height: 400.0,
+        });
     }
 
     fn loaded(bytes: Vec<u8>) -> DetailMessage {
@@ -716,6 +820,107 @@ mod tests {
 
         // Lands within the strip's own precision, which is exact here
         assert_eq!(detail.first_line, target);
+    }
+
+    #[test]
+    fn test_a_window_opens_on_the_classic_line() {
+        // The size detail windows open at is the one the dump was designed
+        // around; anything wider is what earns extra groups
+        assert_eq!(detail(CellValue::from("value")).line_width, LineWidth::CLASSIC);
+    }
+
+    #[test]
+    fn test_a_narrow_window_keeps_the_classic_line() {
+        // Splitting the groups up would make the dump unrecognisable; it
+        // scrolls sideways instead
+        let mut detail = detail(CellValue::from("value"));
+        let _ = detail.resized(window::Id::unique(), Size::new(300.0, 460.0));
+
+        assert_eq!(detail.line_width, LineWidth::CLASSIC);
+    }
+
+    #[test]
+    fn test_a_wider_window_earns_more_groups() {
+        let mut detail = detail(CellValue::from("value"));
+        let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
+
+        assert_eq!(detail.line_width.bytes(), 32);
+    }
+
+    #[test]
+    fn test_the_copied_dump_keeps_the_classic_width() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        let _ = detail.update(loaded(vec![0u8; 64]));
+        let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
+        assert!(detail.line_width.bytes() > LineWidth::CLASSIC.bytes());
+
+        // What is pasted gets compared against hexdump and xxd output; how
+        // wide the window happened to be is no part of that
+        assert_eq!(detail.clipboard_text().unwrap().lines().count(), 4);
+    }
+
+    #[test]
+    fn test_a_resize_keeps_the_byte_on_top_of_the_dump() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        let _ = detail.update(loaded(vec![0u8; 100_000]));
+
+        // Somewhere down the dump, which is where a width change would
+        // otherwise land the reader on a different byte entirely
+        let offset = detail.scroll(100_000).offset_of(1_000);
+        let _ = detail.update(DetailMessage::Scrolled {
+            offset,
+            pane_height: 400.0,
+        });
+        let was_on_top = detail.first_line * detail.line_width.bytes();
+
+        let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
+
+        assert!(detail.line_width.bytes() > LineWidth::CLASSIC.bytes());
+        let now_on_top = detail.first_line * detail.line_width.bytes();
+        assert!(
+            (now_on_top..now_on_top + detail.line_width.bytes()).contains(&was_on_top),
+            "byte {} fell off the first line, which starts at {}",
+            was_on_top,
+            now_on_top
+        );
+    }
+
+    #[test]
+    fn test_the_rendered_block_holds_still_while_scrolling_within_it() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        let _ = detail.update(loaded(vec![0u8; 100_000]));
+        let total = hex_dump::line_count(100_000, detail.line_width);
+
+        scroll_to_line(&mut detail, 100);
+        let block = detail.block(total);
+        let visible = detail.visible_lines();
+
+        // A step of one line renders the same text, which is what lets the
+        // renderer skip shaping it again
+        scroll_to_line(&mut detail, 101);
+        assert_eq!(detail.block(total), block);
+
+        // And wherever the view lands, the block still covers the screen
+        for line in 100..200 {
+            scroll_to_line(&mut detail, line);
+            let (start, len) = detail.block(total);
+            assert!(start <= line, "block starts below the view at line {}", line);
+            assert!(
+                line + visible <= start + len,
+                "block ends above the view at line {}",
+                line
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_resize_sizes_the_pane_before_the_next_scroll() {
+        // Nothing else reports the height until the user scrolls, and a
+        // pane assumed shorter than it is would render a gap
+        let mut detail = detail(CellValue::from("value"));
+        let _ = detail.resized(window::Id::unique(), Size::new(660.0, 900.0));
+
+        assert!(detail.visible_lines() >= (900.0 / LINE_HEIGHT) as usize);
     }
 
     #[test]

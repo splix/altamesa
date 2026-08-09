@@ -278,8 +278,13 @@ impl App {
                     self.viewport_width = size.width;
                     // Account for container padding (10px on each side)
                     self.columns.resize((size.width - 20.0).max(0.0));
+                    return Task::none();
                 }
-                Task::none()
+                // A detail window lays its dump out for the width it has
+                match self.details.get_mut(&window) {
+                    Some(detail) => detail.resized(window, size),
+                    None => Task::none(),
+                }
             }
             Message::ArrowUp => self.scroll_by(-1, visible_count),
             Message::ArrowDown => self.scroll_by(1, visible_count),
@@ -287,7 +292,7 @@ impl App {
             Message::PageDown => self.scroll_by(visible_count as i32, visible_count),
             Message::Home => {
                 self.scroll_offset = 0;
-                self.request_load(LoadRequest::Rows {
+                self.jump_to_offset(LoadRequest::Rows {
                     from: 0,
                     up_to: visible_count + 10,
                 })
@@ -497,10 +502,23 @@ impl App {
         };
         self.scroll_offset = new_offset.min(max_offset);
 
-        self.request_load(LoadRequest::Rows {
+        self.jump_to_offset(LoadRequest::Rows {
             from: self.scroll_offset,
             up_to: self.scroll_offset + visible_count + 10,
         })
+    }
+
+    /// Load for the row the view was just moved to, and take the scrollbar
+    /// with it.
+    ///
+    /// The keys move the view by setting `scroll_offset`, which the table
+    /// renders behind a spacer of that many rows — a scrollbar left where it
+    /// was would show the space above the rows instead of the rows.
+    fn jump_to_offset(&mut self, request: LoadRequest) -> Task<Message> {
+        Task::batch([
+            virtual_table::scroll_to_row(self.scroll_offset, self.total_rows),
+            self.request_load(request),
+        ])
     }
 
     fn theme(&self, _window: window::Id) -> Theme {
@@ -662,6 +680,20 @@ mod tests {
     }
 
     #[test]
+    fn test_paging_takes_the_scrollbar_with_it() {
+        // The keys move the view by setting the offset, and the table
+        // renders that many rows of empty spacer above the rows — a
+        // scrollbar left where it was would show the spacer, not the rows
+        let mut app = App::empty(window::Id::unique(), "test.csv".to_string(), None);
+        app.total_rows = 100_000;
+
+        let task = app.update(Message::PageDown);
+
+        assert!(app.scroll_offset > 0);
+        assert!(task.units() > 0, "nothing was sent to the scrollbar");
+    }
+
+    #[test]
     fn test_a_queued_scan_to_end_survives_newer_scrolling() {
         let scan = LoadRequest::ScanToEnd { visible_count: 30 };
         let rows = LoadRequest::Rows { from: 0, up_to: 50 };
@@ -718,3 +750,4 @@ mod tests {
         assert!(app.cell_menu.is_some());
     }
 }
+

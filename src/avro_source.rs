@@ -369,9 +369,11 @@ fn avro_value_to_cell(value: &Value) -> CellValue {
         Value::Float(f) => (*f).into(),
         Value::Double(d) => (*d).into(),
         Value::Bytes(b) => CellValue::Bytes(CellBytes::from(b.as_slice())),
-        Value::String(s) => s.clone().into(),
+        // From the borrowed str: cloning the String first would copy the
+        // text once to build it and again to share it
+        Value::String(s) => s.as_str().into(),
         Value::Fixed(_, b) => CellValue::Bytes(CellBytes::from(b.as_slice())),
-        Value::Enum(_, s) => s.clone().into(),
+        Value::Enum(_, s) => s.as_str().into(),
         Value::Union(_, inner) => avro_value_to_cell(inner),
         Value::Array(arr) => {
             let items: Vec<String> = arr.iter().map(avro_value_display).collect();
