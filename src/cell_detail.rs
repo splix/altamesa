@@ -1,4 +1,4 @@
-use crate::cell::CellRef;
+use crate::cell::{CellRef, CellValue};
 use crate::cell_save::{SaveError, SaveOutcome};
 use crate::data_source::{CellContent, CellExtent};
 use crate::virtual_scroll::VirtualScroll;
@@ -27,6 +27,15 @@ const LINE_BUFFER: usize = 4;
 /// Cap on what the Copy button puts on the clipboard. The pane itself shows
 /// everything it holds — but a clipboard is no place for a gigabyte.
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+
+/// Most text the window will lay out.
+///
+/// The text pane hands the whole value to one widget, so its cost is the
+/// value's size — and every window belongs to the same process, so a pause
+/// spent shaping glyphs is the whole app's. Past this the window opens on the
+/// byte view, which renders a screenful whatever the value's size. Save is
+/// unaffected: it writes the value, not what the window shows.
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// A projection of the cell value; one tab each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +73,35 @@ enum SaveState {
     Failed(SaveError),
 }
 
+/// The value's text form, or why the window will not show one.
+enum TextView {
+    /// Binary: hex digits are not a text rendering of a blob, so those
+    /// windows show the byte view alone.
+    Binary,
+    Shown(String),
+    /// Text past [`MAX_TEXT_BYTES`], kept as its length alone — holding the
+    /// string would cost the memory without a pane to put it in.
+    TooLong(usize),
+}
+
+impl TextView {
+    fn of(value: &CellValue) -> Self {
+        match value.as_text() {
+            None => Self::Binary,
+            Some(text) if text.len() > MAX_TEXT_BYTES => Self::TooLong(text.len()),
+            Some(text) => Self::Shown(text),
+        }
+    }
+
+    /// The text the window shows, if it shows any.
+    fn shown(&self) -> Option<&str> {
+        match self {
+            Self::Shown(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
 /// The value's bytes, or why they are not here.
 enum Dump {
     /// Held as bytes, not as dump text: the text is four times the size, and
@@ -84,9 +122,7 @@ pub struct CellDetail {
     /// back to the file for the value: what the window holds is capped, and
     /// a saved file must not be.
     cell: CellRef,
-    /// None for binary values: hex digits are not a text rendering of a
-    /// blob, so those windows show the byte view alone.
-    text: Option<String>,
+    text: TextView,
     dump: Dump,
     tab: DetailTab,
     /// First dump line on screen. The pane renders from here, so a value of
@@ -99,10 +135,10 @@ pub struct CellDetail {
 
 impl CellDetail {
     pub fn new(cell: CellRef) -> Self {
-        let text = cell.value.as_text();
+        let text = TextView::of(&cell.value);
         Self {
-            // Binary opens on the only tab it has
-            tab: if text.is_some() {
+            // A window without a text tab opens on the only one it has
+            tab: if text.shown().is_some() {
                 DetailTab::Text
             } else {
                 DetailTab::Hex
@@ -174,7 +210,7 @@ impl CellDetail {
     /// rendering the pane line by line.
     fn clipboard_text(&self) -> Option<String> {
         match (self.tab, &self.dump) {
-            (DetailTab::Text, _) => self.text.as_deref().map(clipped),
+            (DetailTab::Text, _) => self.text.shown().map(clipped),
             (DetailTab::Hex, Dump::Ready(content)) => {
                 Some(hex_dump::dump(&content.bytes, MAX_CLIPBOARD_BYTES))
             }
@@ -186,7 +222,7 @@ impl CellDetail {
     /// so the app knows which of several open windows the event came from.
     pub fn view(&self, window: window::Id) -> Element<'_, Message> {
         let mut tabs = Row::new().spacing(2);
-        if self.text.is_some() {
+        if self.text.shown().is_some() {
             tabs = tabs.push(self.tab_button("Text", DetailTab::Text, window));
         }
         tabs = tabs.push(self.tab_button("Hex", DetailTab::Hex, window));
@@ -219,7 +255,10 @@ impl CellDetail {
         };
 
         let mut content = column![container(tabs).padding([6, 8])];
-        if let Some(notice) = self.truncation_notice() {
+        for notice in [self.long_text_notice(), self.truncation_notice()]
+            .into_iter()
+            .flatten()
+        {
             content = content.push(notice);
         }
 
@@ -263,28 +302,30 @@ impl CellDetail {
         }
 
         // Says what Save does too: the cap is the window's, not the value's
-        let message = format!(
+        Some(notice(format!(
             "Showing the first {} of {} — this value is larger than the viewer will hold. Save writes all of it.",
             human_size(content.bytes.len()),
             human_size(content.total_len),
-        );
-        Some(
-            container(text(message).size(12).color(Color::from_rgb(0.98, 0.83, 0.45)))
-                .width(Fill)
-                .padding([6, 10])
-                .style(|_theme: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.24, 0.20, 0.12))),
-                    ..Default::default()
-                })
-                .into(),
-        )
+        )))
+    }
+
+    /// Says why a value that has a text form is showing its bytes instead,
+    /// rather than leaving a window with one tab and no explanation.
+    fn long_text_notice(&self) -> Option<Element<'_, Message>> {
+        let TextView::TooLong(len) = &self.text else {
+            return None;
+        };
+        Some(notice(format!(
+            "{} of text — too much to lay out, so this window shows its bytes. Save writes the text.",
+            human_size(*len),
+        )))
     }
 
     /// The whole value as wrapped text — the reason the window exists for
     /// values far longer than a table cell.
     fn text_pane(&self) -> Element<'_, Message> {
         scrollable(
-            container(text(self.text.as_deref().unwrap_or_default()).size(14))
+            container(text(self.text.shown().unwrap_or_default()).size(14))
                 .width(Fill)
                 .padding(10),
         )
@@ -358,7 +399,7 @@ impl CellDetail {
 
     fn can_copy(&self) -> bool {
         match (self.tab, &self.dump) {
-            (DetailTab::Text, _) => self.text.is_some(),
+            (DetailTab::Text, _) => self.text.shown().is_some(),
             (DetailTab::Hex, Dump::Ready(_)) => true,
             (DetailTab::Hex, _) => false,
         }
@@ -419,6 +460,19 @@ fn human_size(bytes: usize) -> String {
 /// Empty space standing in for the dump lines above and below the viewport.
 fn spacer(height: f32) -> Element<'static, Message> {
     container(text("")).height(Length::Fixed(height)).into()
+}
+
+/// A line about the value rather than the value itself, across the top of
+/// the window where it cannot be missed.
+fn notice(message: String) -> Element<'static, Message> {
+    container(text(message).size(12).color(Color::from_rgb(0.98, 0.83, 0.45)))
+        .width(Fill)
+        .padding([6, 10])
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.24, 0.20, 0.12))),
+            ..Default::default()
+        })
+        .into()
 }
 
 /// A line about the dump rather than the dump itself.
@@ -486,7 +540,7 @@ mod tests {
     fn test_binary_value_has_only_the_hex_tab() {
         let detail = detail(CellValue::from(&[0x01u8, 0xab][..]));
         assert_eq!(detail.tab, DetailTab::Hex);
-        assert_eq!(detail.text, None);
+        assert!(matches!(detail.text, TextView::Binary));
         assert!(detail.clipboard_text().unwrap().contains("01 ab "));
     }
 
@@ -589,6 +643,35 @@ mod tests {
 
         let copied = detail.clipboard_text().unwrap();
         assert_eq!(copied.lines().last(), Some("… 1 more bytes not shown"));
+    }
+
+    #[test]
+    fn test_text_past_the_cap_has_no_text_tab() {
+        // One widget lays the whole string out, so a value this size would
+        // stall every window in the app while it was shaped
+        let detail = detail(CellValue::from("x".repeat(MAX_TEXT_BYTES + 1)));
+
+        assert!(matches!(detail.text, TextView::TooLong(_)));
+        assert_eq!(detail.tab, DetailTab::Hex);
+        assert!(detail.long_text_notice().is_some());
+        // Its bytes are still there to look at, and to copy from
+        assert!(detail.can_copy());
+        assert!(detail.clipboard_text().unwrap().contains("78 78 78"));
+    }
+
+    #[test]
+    fn test_text_within_the_cap_still_opens_as_text() {
+        let detail = detail(CellValue::from("x".repeat(MAX_TEXT_BYTES)));
+
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert!(detail.long_text_notice().is_none());
+    }
+
+    #[test]
+    fn test_a_binary_value_gets_no_long_text_notice() {
+        // It never had a text form to withhold
+        let detail = detail(CellValue::Bytes(CellBytes::Size(4096)));
+        assert!(detail.long_text_notice().is_none());
     }
 
     #[test]
