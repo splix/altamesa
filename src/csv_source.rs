@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
 /// how a viewer of a 20 GB file gets killed halfway through it.
 const MAX_CACHE_ROWS: usize = 50_000;
 
+/// Rows loaded before the requested window whenever the reader has to seek.
+///
+/// Going back costs a pass over everything before the target, so a window
+/// that started exactly at the first row asked for would pay that pass again
+/// on the very next step upward — once per scroll, for as long as the user
+/// keeps scrolling up.
+const READ_BEHIND_ROWS: usize = 5_000;
+
 /// Data source for a delimited text file.
 ///
 /// A CSV reader is a one-way cursor over an unindexed file: it can say what
@@ -182,7 +190,7 @@ impl DataSource for CsvDataSource {
                 reader_pos = self.reader_position,
                 "ensure_rows_loaded: seeking"
             );
-            self.seek_to(from);
+            self.seek_to(from.saturating_sub(READ_BEHIND_ROWS));
         }
 
         let count = up_to
@@ -327,26 +335,47 @@ mod tests {
         assert_eq!(source.get_row(1), Some(&vec!["4".into(), "5".into()]));
     }
 
-    #[test]
-    fn test_scrolling_back_past_the_window_rereads_the_file() {
+    /// A one-column file whose every row is its own index.
+    fn numbered_csv(rows: usize) -> NamedTempFile {
         let mut content = String::from("n\n");
-        for i in 0..300 {
+        for i in 0..rows {
             content.push_str(&format!("{}\n", i));
         }
-        let csv = create_test_csv(&content);
+        create_test_csv(&content)
+    }
+
+    #[test]
+    fn test_scrolling_back_past_the_window_rereads_the_file() {
+        let csv = numbered_csv(20_000);
         let mut source = CsvDataSource::new(csv.path()).unwrap();
 
-        // Jumping ahead moves the window; the rows behind it are let go
-        source.ensure_rows_loaded(200, 210);
-        assert_eq!(source.get_row(200), Some(&vec!["200".into()]));
+        // Jumping ahead moves the window; the rows well behind it are let go
+        source.ensure_rows_loaded(15_000, 15_040);
+        assert_eq!(source.get_row(15_000), Some(&vec!["15000".into()]));
         assert!(source.get_row(0).is_none());
 
         // Coming back opens the file again — the only way back for a cursor
         // that reads forward only
-        source.ensure_rows_loaded(0, 10);
+        source.ensure_rows_loaded(0, 40);
         assert_eq!(source.get_row(0), Some(&vec!["0".into()]));
-        assert_eq!(source.known_row_count(), 300);
-        assert!(source.is_eof());
+        // What the pass over the file found stands, even from the top again
+        assert_eq!(source.known_row_count(), 20_000);
+    }
+
+    #[test]
+    fn test_a_seek_keeps_rows_behind_the_window() {
+        let csv = numbered_csv(20_000);
+        let mut source = CsvDataSource::new(csv.path()).unwrap();
+
+        source.ensure_rows_loaded(15_000, 15_040);
+
+        // The window reaches back behind where the view landed, so the step
+        // that scrolling up takes next is already in hand
+        assert_eq!(source.cache.start(), 15_000 - READ_BEHIND_ROWS);
+        assert!(
+            !source.ensure_rows_loaded(14_960, 15_000),
+            "a screen back should not send the reader over the file again"
+        );
     }
 
     #[test]

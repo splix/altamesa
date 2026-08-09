@@ -383,9 +383,12 @@ impl App {
             }
             Message::Loaded(outcome) => {
                 self.loading = false;
-                // A count that grew re-scales the scroll strip, so the pixel
-                // the scrollbar sits at no longer means the row it did
-                let rescaled = self.total_rows != outcome.total_rows;
+                // Only a count that grew far enough to rescale the strip
+                // moves the row a standing pixel offset means. Anything less
+                // and re-anchoring would drag a scrolling user backwards to
+                // wherever the last processed scroll event left them
+                let rescaled = virtual_table::row_offset(self.scroll_offset, self.total_rows)
+                    != virtual_table::row_offset(self.scroll_offset, outcome.total_rows);
                 self.total_rows = outcome.total_rows;
                 self.is_eof = outcome.is_eof;
 

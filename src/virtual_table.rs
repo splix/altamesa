@@ -1,4 +1,5 @@
 use crate::cell::{CellBytes, CellRef, CellValue};
+use crate::columns::MAX_CELL_CHARS;
 use crate::virtual_scroll::VirtualScroll;
 use crate::data_source::TableData;
 use crate::{ColumnResizeState, Message};
@@ -26,13 +27,21 @@ fn scroll_id() -> Id {
     Id::new("table-rows")
 }
 
+/// Where a row sits on the strip of a table this long.
+///
+/// A growing row count only moves this once the strip is compressed — below
+/// that a row keeps its pixel however many rows turn up later, which is what
+/// makes re-anchoring unnecessary for most files.
+pub fn row_offset(row: usize, total_rows: usize) -> f32 {
+    scroll(total_rows).offset_of(row)
+}
+
 /// Put the scrollable back on `row`.
 ///
-/// The strip maps pixels to rows through the row count, so a count that grows
-/// — every source that only learns its size by reading — quietly re-points a
-/// standing pixel offset at a different row. Re-anchoring keeps the row the
-/// user is looking at under them, and is also how a jump to the end (which
-/// moves the row, not the scrollbar) reaches the scrollbar.
+/// Used when the strip rescaled under a standing pixel offset, and when a
+/// jump to the end moved the row without moving the scrollbar. Not on every
+/// load: a re-anchor lands the scrollbar where the app last knew the view to
+/// be, which for a user still scrolling is somewhere behind them.
 pub fn scroll_to_row(row: usize, total_rows: usize) -> Task<Message> {
     operation::scroll_to(
         scroll_id(),
@@ -40,7 +49,7 @@ pub fn scroll_to_row(row: usize, total_rows: usize) -> Task<Message> {
         // this one's business
         AbsoluteOffset {
             x: None,
-            y: Some(scroll(total_rows).offset_of(row)),
+            y: Some(row_offset(row, total_rows)),
         },
     )
 }
@@ -350,7 +359,7 @@ fn build_data_row(
             };
             let content: Element<'static, Message> = match cell_value {
                 CellValue::Pending => skeleton_bar(width),
-                _ => text(cell_value.to_string())
+                _ => text(cell_value.cell_text(MAX_CELL_CHARS))
                     .font(font)
                     .size(13)
                     .wrapping(Wrapping::None)
@@ -437,3 +446,4 @@ pub fn status_bar(
         .width(Fill)
         .into()
 }
+

@@ -161,6 +161,21 @@ impl CellValue {
         self.has_content().then(|| self.to_string())
     }
 
+    /// The value as a table cell renders it, at most `max_chars` of it.
+    ///
+    /// A cell is a few hundred pixels wide and clips what does not fit, so
+    /// the rest is invisible — and laying out a megabyte to hide all but
+    /// sixty characters of it is the most expensive thing a frame can do.
+    pub fn cell_text(&self, max_chars: usize) -> String {
+        match self {
+            Self::Text(text) => match text.char_indices().nth(max_chars) {
+                Some((end, _)) => text[..end].to_string(),
+                None => text.to_string(),
+            },
+            other => other.to_string(),
+        }
+    }
+
     /// The value as text, or None for binary: a blob has no text form, and
     /// the hex digits a binary cell renders are a byte view already — one
     /// the detail window shows properly.
@@ -179,9 +194,11 @@ impl CellValue {
     /// clipboard and the file it came from all render it — not as the eight
     /// machine bytes behind it.
     pub fn file_bytes(&self) -> Cow<'_, [u8]> {
-        match self.as_text() {
-            Some(text) => Cow::Owned(text.into_bytes()),
-            None => self.raw_bytes(),
+        match self {
+            // Text is already its file form; a save of it need not copy
+            Self::Text(text) => Cow::Borrowed(text.as_bytes()),
+            Self::Bytes(_) => self.raw_bytes(),
+            other => Cow::Owned(other.to_string().into_bytes()),
         }
     }
 
@@ -382,6 +399,40 @@ mod tests {
             CellValue::from(&[0x01u8, 0xab][..]).clipboard_text(),
             Some("01ab".to_string())
         );
+    }
+
+    #[test]
+    fn test_cloning_a_text_cell_shares_its_text() {
+        // A row is cloned to reach the view on every frame, and again into
+        // every cell's messages; copying the text there is what stops a
+        // table with large values from scrolling at all
+        let cell = CellValue::from("x".repeat(4096));
+        let copy = cell.clone();
+
+        let (CellValue::Text(original), CellValue::Text(cloned)) = (cell, copy) else {
+            panic!("not text");
+        };
+        assert!(Arc::ptr_eq(&original, &cloned));
+    }
+
+    #[test]
+    fn test_a_cell_renders_only_what_it_can_show() {
+        let cell = CellValue::from("x".repeat(10_000));
+        assert_eq!(cell.cell_text(64).len(), 64);
+        // Short values are untouched, and so is everything with no text of
+        // its own to cut
+        assert_eq!(CellValue::from("short").cell_text(64), "short");
+        assert_eq!(CellValue::from(42i64).cell_text(64), "42");
+    }
+
+    #[test]
+    fn test_a_cell_is_cut_between_characters() {
+        // Cutting inside one would panic on the slice
+        let cell = CellValue::from("é".repeat(100));
+        let shown = cell.cell_text(10);
+
+        assert_eq!(shown.chars().count(), 10);
+        assert_eq!(shown, "é".repeat(10));
     }
 
     #[test]

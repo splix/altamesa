@@ -11,6 +11,11 @@ pub const SAMPLE_ROWS: usize = 100;
 const CHAR_WIDTH: f32 = 8.0;
 const CELL_PADDING: f32 = 16.0;
 
+/// Characters a cell can possibly show: the widest a column is allowed to
+/// be, at a generously narrow character. Everything past this is clipped, so
+/// rendering or measuring it is work nobody sees.
+pub const MAX_CELL_CHARS: usize = (MAX_COLUMN_WIDTH / 4.0) as usize;
+
 /// Manages column widths for table display.
 /// Supports proportional resizing while respecting min/max bounds.
 /// Columns can be "fixed" by user interaction, exempting them from auto-resize.
@@ -47,7 +52,7 @@ impl Columns {
         for row in sample {
             for (i, cell) in row.iter().enumerate() {
                 if i < max_chars.len() {
-                    max_chars[i] = max_chars[i].max(cell.to_string().width());
+                    max_chars[i] = max_chars[i].max(cell.cell_text(MAX_CELL_CHARS).width());
                 }
             }
         }
@@ -184,6 +189,17 @@ mod tests {
 
     fn text_row(cells: &[&str]) -> Row {
         cells.iter().map(|&c| CellValue::from(c)).collect()
+    }
+
+    #[test]
+    fn test_estimate_measures_only_what_a_column_could_show() {
+        // A column stops at MAX_COLUMN_WIDTH however long the value is, so
+        // measuring the whole of a megabyte-long cell — a hundred rows of
+        // them, at open — buys nothing
+        let sample = vec![text_row(&["x".repeat(1_000_000).as_str()])];
+        let columns = Columns::estimate(&["h".to_string()], &sample);
+
+        assert_eq!(columns.widths(), &[MAX_COLUMN_WIDTH]);
     }
 
     #[test]
