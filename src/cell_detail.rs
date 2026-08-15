@@ -1,7 +1,7 @@
 use crate::cell::{CellRef, CellValue};
 use crate::cell_save::{SaveError, SaveOutcome};
 use crate::data_source::{CellContent, CellExtent};
-use crate::hex_dump::LineWidth;
+use crate::hex_dump::LineLayout;
 use crate::virtual_scroll::VirtualScroll;
 use crate::{hex_dump, Message};
 use iced::alignment::{Horizontal, Vertical};
@@ -143,8 +143,8 @@ pub struct CellDetail {
     first_line: usize,
     /// Height of the dump area, which is how many lines that is.
     pane_height: f32,
-    /// Bytes per dump line, as many as the window is wide enough for.
-    line_width: LineWidth,
+    /// How a dump line is laid out for the width the window has.
+    layout: LineLayout,
     save: SaveState,
 }
 
@@ -172,7 +172,7 @@ impl CellDetail {
             pane_height: ASSUMED_PANE_HEIGHT,
             // What detail windows are opened at fits the classic line, and
             // the first resize brings whatever the window really got
-            line_width: LineWidth::CLASSIC,
+            layout: LineLayout::CLASSIC,
             save: SaveState::Idle,
         }
     }
@@ -192,10 +192,14 @@ impl CellDetail {
     /// Lay the dump out for a window this size.
     ///
     /// A wider window fits more groups on a line, which is most of the reason
-    /// to widen one. The byte at the top of the pane is kept where it is:
-    /// that byte is what the user is reading, and at a new width it belongs
-    /// to a different line at a different place on the strip — which is why
-    /// the scrollbar has to be sent after it.
+    /// to widen one; in between it stretches the gaps, so the dump follows
+    /// the window rather than waiting for a whole pair of groups to fit.
+    ///
+    /// Only a line that holds a different number of bytes moves the reader:
+    /// the byte at the top of the pane is kept where it is, because that byte
+    /// is what the user is reading and it now belongs to a different line at
+    /// a different place on the strip — which is why the scrollbar has to be
+    /// sent after it.
     pub fn resized(&mut self, window: window::Id, size: Size) -> Task<Message> {
         // The pane is never taller than the window it is in. The scrollable
         // reports its real height on the next scroll; until then, rendering
@@ -203,14 +207,15 @@ impl CellDetail {
         // gap under the dump for as long as nobody scrolls
         self.pane_height = size.height;
 
-        let width = LineWidth::fitting(dump_columns(size.width), self.len());
-        if width == self.line_width {
+        let layout = LineLayout::fitting(dump_columns(size.width), self.len());
+        let first_byte = self.first_line * self.layout.bytes();
+        let rewrapped = layout.bytes() != self.layout.bytes();
+        self.layout = layout;
+
+        if !rewrapped {
             return Task::none();
         }
-
-        let first_byte = self.first_line * self.line_width.bytes();
-        self.line_width = width;
-        self.first_line = first_byte / width.bytes();
+        self.first_line = first_byte / layout.bytes();
 
         operation::scroll_to(
             dump_id(window),
@@ -277,7 +282,7 @@ impl CellDetail {
                 Some(hex_dump::dump(
                     &content.bytes,
                     MAX_CLIPBOARD_BYTES,
-                    LineWidth::CLASSIC,
+                    LineLayout::CLASSIC,
                 ))
             }
             (DetailTab::Hex, _) => None,
@@ -410,11 +415,11 @@ impl CellDetail {
         let bytes = &content.bytes;
 
         let scroll = self.scroll(bytes.len());
-        let total_lines = hex_dump::line_count(bytes.len(), self.line_width);
+        let total_lines = hex_dump::line_count(bytes.len(), self.layout);
         let (first_line, rendered) = self.block(total_lines);
 
         let dump = container(
-            text(hex_dump::lines(bytes, first_line, rendered, self.line_width))
+            text(hex_dump::lines(bytes, first_line, rendered, self.layout))
                 .font(Font::MONOSPACE)
                 .size(DUMP_TEXT_SIZE)
                 // Wrapping would fold a dump line in half and destroy the
@@ -456,7 +461,7 @@ impl CellDetail {
     }
 
     fn scroll(&self, len: usize) -> VirtualScroll {
-        VirtualScroll::new(LINE_HEIGHT, hex_dump::line_count(len, self.line_width))
+        VirtualScroll::new(LINE_HEIGHT, hex_dump::line_count(len, self.layout))
     }
 
     fn visible_lines(&self) -> usize {
@@ -826,7 +831,7 @@ mod tests {
     fn test_a_window_opens_on_the_classic_line() {
         // The size detail windows open at is the one the dump was designed
         // around; anything wider is what earns extra groups
-        assert_eq!(detail(CellValue::from("value")).line_width, LineWidth::CLASSIC);
+        assert_eq!(detail(CellValue::from("value")).layout, LineLayout::CLASSIC);
     }
 
     #[test]
@@ -836,7 +841,7 @@ mod tests {
         let mut detail = detail(CellValue::from("value"));
         let _ = detail.resized(window::Id::unique(), Size::new(300.0, 460.0));
 
-        assert_eq!(detail.line_width, LineWidth::CLASSIC);
+        assert_eq!(detail.layout, LineLayout::CLASSIC);
     }
 
     #[test]
@@ -844,7 +849,25 @@ mod tests {
         let mut detail = detail(CellValue::from("value"));
         let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
 
-        assert_eq!(detail.line_width.bytes(), 32);
+        assert_eq!(detail.layout.bytes(), 32);
+    }
+
+    #[test]
+    fn test_a_small_resize_stretches_the_line_instead_of_rewrapping() {
+        // Not yet room for another pair of groups, and the dump should still
+        // follow the edge being dragged rather than sit there until it is
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+        let _ = detail.update(loaded(vec![0u8; 100_000]));
+        let _ = detail.resized(window::Id::unique(), Size::new(700.0, 460.0));
+        scroll_to_line(&mut detail, 1_000);
+
+        let before = detail.layout;
+        let _ = detail.resized(window::Id::unique(), Size::new(760.0, 460.0));
+
+        assert_ne!(detail.layout, before);
+        assert_eq!(detail.layout.bytes(), before.bytes());
+        // Nothing rewrapped, so the reader is left on the line they were on
+        assert_eq!(detail.first_line, 1_000);
     }
 
     #[test]
@@ -852,7 +875,7 @@ mod tests {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
         let _ = detail.update(loaded(vec![0u8; 64]));
         let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
-        assert!(detail.line_width.bytes() > LineWidth::CLASSIC.bytes());
+        assert!(detail.layout.bytes() > LineLayout::CLASSIC.bytes());
 
         // What is pasted gets compared against hexdump and xxd output; how
         // wide the window happened to be is no part of that
@@ -871,14 +894,14 @@ mod tests {
             offset,
             pane_height: 400.0,
         });
-        let was_on_top = detail.first_line * detail.line_width.bytes();
+        let was_on_top = detail.first_line * detail.layout.bytes();
 
         let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
 
-        assert!(detail.line_width.bytes() > LineWidth::CLASSIC.bytes());
-        let now_on_top = detail.first_line * detail.line_width.bytes();
+        assert!(detail.layout.bytes() > LineLayout::CLASSIC.bytes());
+        let now_on_top = detail.first_line * detail.layout.bytes();
         assert!(
-            (now_on_top..now_on_top + detail.line_width.bytes()).contains(&was_on_top),
+            (now_on_top..now_on_top + detail.layout.bytes()).contains(&was_on_top),
             "byte {} fell off the first line, which starts at {}",
             was_on_top,
             now_on_top
@@ -889,7 +912,7 @@ mod tests {
     fn test_the_rendered_block_holds_still_while_scrolling_within_it() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
         let _ = detail.update(loaded(vec![0u8; 100_000]));
-        let total = hex_dump::line_count(100_000, detail.line_width);
+        let total = hex_dump::line_count(100_000, detail.layout);
 
         scroll_to_line(&mut detail, 100);
         let block = detail.block(total);
