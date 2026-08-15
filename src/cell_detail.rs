@@ -11,6 +11,7 @@ use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{button, column, container, row, scrollable, text, Id, Row};
 use iced::{window, Background, Border, Color, Element, Fill, Font, Length, Size, Task, Theme};
 use std::path::PathBuf;
+use std::str;
 use std::sync::Arc;
 
 /// Height one dump line is laid out at. Set on the text itself as well, so
@@ -88,8 +89,8 @@ enum SaveState {
 
 /// The value's text form, or why the window will not show one.
 enum TextView {
-    /// Binary: hex digits are not a text rendering of a blob, so those
-    /// windows show the byte view alone.
+    /// Bytes that read as nothing but bytes, so the window shows the byte
+    /// view alone: hex digits are not a text rendering of a blob.
     Binary,
     Shown(String),
     /// Text past [`MAX_TEXT_BYTES`], kept as its length alone — holding the
@@ -106,6 +107,34 @@ impl TextView {
         }
     }
 
+    /// The text a binary value turns out to hold, if it holds any.
+    ///
+    /// A byte column is where a format without a string type keeps its
+    /// strings: Avro and Parquet both carry JSON that way, and a window that
+    /// offered nothing but hex digits for it would be hiding the value from
+    /// the one person who asked to see it.
+    fn of_bytes(bytes: &[u8]) -> Self {
+        // A value with nothing in it is no evidence that the column is text,
+        // and a tab claiming it reads as text would be saying more than the
+        // bytes do. The byte view shows an empty value as plainly
+        if bytes.is_empty() {
+            return Self::Binary;
+        }
+        // Past the cap only the head is decoded. The rest could not be laid
+        // out either way, and every window in the app shares the thread that
+        // would be walking a gigabyte to find that out
+        if bytes.len() > MAX_TEXT_BYTES {
+            return match decode_head(&bytes[..MAX_TEXT_BYTES]) {
+                Some(head) if is_readable(head) => Self::TooLong(bytes.len()),
+                _ => Self::Binary,
+            };
+        }
+        match str::from_utf8(bytes) {
+            Ok(text) if is_readable(text) => Self::Shown(text.to_string()),
+            _ => Self::Binary,
+        }
+    }
+
     /// The text the window shows, if it shows any.
     fn shown(&self) -> Option<&str> {
         match self {
@@ -113,6 +142,33 @@ impl TextView {
             _ => None,
         }
     }
+}
+
+/// The head of a value as text, or None when it is not UTF-8 at all.
+///
+/// A character the caller's own cut split in half is not held against the
+/// value — where a head ends says nothing about what it is — so what came
+/// before the cut is what comes back.
+fn decode_head(bytes: &[u8]) -> Option<&str> {
+    match str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if error.error_len().is_none() => {
+            str::from_utf8(&bytes[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Whether text is text to read, rather than bytes that happen to decode.
+///
+/// Control characters are what tells the two apart: a run of NUL bytes is
+/// valid UTF-8, and a fixed-size binary column padded with them would open
+/// on a text tab holding nothing anyone can see. Tabs and newlines are what
+/// text is made of, so they do not count.
+fn is_readable(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|char| char.is_control() && !matches!(char, '\t' | '\n' | '\r'))
 }
 
 /// The value's bytes, or why they are not here.
@@ -150,7 +206,22 @@ pub struct CellDetail {
 
 impl CellDetail {
     pub fn new(cell: CellRef) -> Self {
-        let text = TextView::of(&cell.value);
+        let dump = if cell.value.needs_full_read() {
+            Dump::Loading
+        } else {
+            Dump::Ready(Arc::new(CellContent::from_vec(
+                cell.value.raw_bytes().into_owned(),
+                CellExtent::Viewable,
+            )))
+        };
+        // What a byte column holds is the only thing that says whether it is
+        // text; bytes still on their way from the file get asked once they
+        // arrive
+        let text = match (&cell.value, &dump) {
+            (CellValue::Bytes(_), Dump::Ready(content)) => TextView::of_bytes(&content.bytes),
+            _ => TextView::of(&cell.value),
+        };
+
         Self {
             // A window without a text tab opens on the only one it has
             tab: if text.shown().is_some() {
@@ -158,14 +229,7 @@ impl CellDetail {
             } else {
                 DetailTab::Hex
             },
-            dump: if cell.value.needs_full_read() {
-                Dump::Loading
-            } else {
-                Dump::Ready(Arc::new(CellContent::from_vec(
-                    cell.value.raw_bytes().into_owned(),
-                    CellExtent::Viewable,
-                )))
-            },
+            dump,
             text,
             cell,
             first_line: 0,
@@ -239,7 +303,17 @@ impl CellDetail {
             DetailMessage::SelectTab(tab) => self.tab = tab,
             DetailMessage::Loaded(content) => {
                 self.dump = match content {
-                    Some(content) => Dump::Ready(content),
+                    Some(content) => {
+                        self.text = TextView::of_bytes(&content.bytes);
+                        // Bytes that turn out to be text open on it, the same
+                        // as a value that arrived as text would: the byte
+                        // view was all this window had to offer while they
+                        // were still coming
+                        if self.text.shown().is_some() {
+                            self.tab = DetailTab::Text;
+                        }
+                        Dump::Ready(content)
+                    }
                     None => Dump::Unavailable,
                 }
             }
@@ -651,6 +725,78 @@ mod tests {
         assert_eq!(detail.tab, DetailTab::Hex);
         assert!(matches!(detail.text, TextView::Binary));
         assert!(detail.clipboard_text().unwrap().contains("01 ab "));
+    }
+
+    #[test]
+    fn test_bytes_holding_text_get_a_text_tab() {
+        // What Avro and Parquet columns without a string type are full of
+        let detail = detail(CellValue::from(&br#"{"id":1}"#[..]));
+
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(detail.clipboard_text(), Some(r#"{"id":1}"#.to_string()));
+    }
+
+    #[test]
+    fn test_bytes_that_only_decode_stay_binary() {
+        // Valid UTF-8, every one of them, and not a thing to read: a text
+        // tab here would show an empty pane over a value that has content
+        for bytes in [vec![0u8; 8], vec![0x1b, 0x5b, 0x00, 0x07]] {
+            let detail = detail(CellValue::from(&bytes[..]));
+            assert!(matches!(detail.text, TextView::Binary), "{:?}", bytes);
+            assert_eq!(detail.tab, DetailTab::Hex);
+        }
+    }
+
+    #[test]
+    fn test_a_value_with_no_bytes_claims_nothing() {
+        // A text tab would be asserting the column reads as text, which no
+        // bytes at all are evidence of
+        let detail = detail(CellValue::from(&[][..]));
+
+        assert!(matches!(detail.text, TextView::Binary));
+        assert_eq!(detail.tab, DetailTab::Hex);
+    }
+
+    #[test]
+    fn test_bytes_read_from_the_file_gain_the_text_tab() {
+        // The size is all the row cache kept, so the window opens on hex and
+        // only finds out what it has once the read comes back
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(64)));
+        assert_eq!(detail.tab, DetailTab::Hex);
+
+        let json = br#"{"event":"click","x":10}"#.to_vec();
+        let _ = detail.update(loaded(json.clone()));
+
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(
+            detail.clipboard_text(),
+            Some(String::from_utf8(json).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_bytes_read_from_the_file_stay_binary_when_they_are() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(4)));
+        let _ = detail.update(loaded(vec![0xff, 0xfe, 0x00, 0x01]));
+
+        assert_eq!(detail.tab, DetailTab::Hex);
+        assert!(matches!(detail.text, TextView::Binary));
+    }
+
+    #[test]
+    fn test_text_in_bytes_past_the_cap_says_so() {
+        // The odd byte in front puts the cut inside a character on purpose:
+        // where the head ends says nothing about what the value is
+        let mut bytes = b"x".to_vec();
+        bytes.extend("é".repeat(MAX_TEXT_BYTES / 2).into_bytes());
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
+
+        let _ = detail.update(loaded(bytes));
+
+        assert!(matches!(detail.text, TextView::TooLong(_)));
+        assert!(detail.long_text_notice().is_some());
+        // Too much to lay out is not too much to look at
+        assert_eq!(detail.tab, DetailTab::Hex);
     }
 
     #[test]
