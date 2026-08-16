@@ -466,14 +466,28 @@ impl CellDetail {
         )))
     }
 
-    /// The whole value as wrapped text — the reason the window exists for
-    /// values far longer than a table cell.
+    /// The whole value as text — the reason the window exists for values far
+    /// longer than a table cell.
+    ///
+    /// Scrolled both ways rather than wrapped. A value long enough to open a
+    /// window for is taller than the pane, and a minified JSON or a log line
+    /// is wider than it — and wrapping is not the answer to the second: a
+    /// scrollable lays its content out at unbounded width, so the wrap would
+    /// never happen anyway, and folding a value's own lines in half hides
+    /// where they really end.
     fn text_pane(&self) -> Element<'_, Message> {
         scrollable(
-            container(text(self.text.shown().unwrap_or_default()).size(14))
-                .width(Fill)
-                .padding(10),
+            container(
+                text(self.text.shown().unwrap_or_default())
+                    .size(14)
+                    .wrapping(Wrapping::None),
+            )
+            .padding(10),
         )
+        .direction(Direction::Both {
+            vertical: Scrollbar::default(),
+            horizontal: Scrollbar::default(),
+        })
         .height(Fill)
         .into()
     }
