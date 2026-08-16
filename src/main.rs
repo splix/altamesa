@@ -7,6 +7,7 @@ mod columns;
 mod csv_source;
 mod data_source;
 mod hex_dump;
+mod json_format;
 mod parquet_source;
 mod row_cache;
 mod virtual_scroll;

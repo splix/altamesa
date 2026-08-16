@@ -17,6 +17,9 @@ arrow = { version = "56", default-features = false }
 parquet = { version = "56", features = ["arrow"] }
 # Native open/save dialogs; iced has none of its own
 rfd = "0.17"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+json-pretty-compact = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

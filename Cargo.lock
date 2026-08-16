@@ -77,8 +77,11 @@ dependencies = [
  "arrow",
  "csv",
  "iced",
+ "json-pretty-compact",
  "parquet",
  "rfd",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -1969,6 +1972,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "json-pretty-compact"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62a9c1f06b173b0da0ccc8cae00599d7b3ceda6e76d68be9b6bc2c941adafe0e"
+dependencies = [
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3471,6 +3484,7 @@ version = "1.0.149"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

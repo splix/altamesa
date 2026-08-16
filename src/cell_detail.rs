@@ -3,12 +3,12 @@ use crate::cell_save::{SaveError, SaveOutcome};
 use crate::data_source::{CellContent, CellExtent};
 use crate::hex_dump::LineLayout;
 use crate::virtual_scroll::VirtualScroll;
-use crate::{hex_dump, Message};
+use crate::{hex_dump, json_format, Message};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{button, column, container, row, scrollable, text, Id, Row};
+use iced::widget::{button, column, container, scrollable, text, Id, Row};
 use iced::{window, Background, Border, Color, Element, Fill, Font, Length, Size, Task, Theme};
 use std::path::PathBuf;
 use std::str;
@@ -60,6 +60,27 @@ pub enum DetailTab {
     Hex,
 }
 
+/// How the text tab lays the value out.
+///
+/// More renderings are expected here as formats a column carries as text get
+/// recognised — XML, and CSV within a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFormat {
+    /// Byte for byte what the file holds.
+    Raw,
+    /// The same value re-indented as JSON.
+    Json,
+}
+
+impl TextFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Raw => "Unformatted",
+            Self::Json => "JSON",
+        }
+    }
+}
+
 /// Something that happened in a detail window.
 ///
 /// One message type for the whole window, so the app routes by window id in
@@ -67,6 +88,7 @@ pub enum DetailTab {
 #[derive(Debug, Clone)]
 pub enum DetailMessage {
     SelectTab(DetailTab),
+    SelectFormat(TextFormat),
     /// Content read from the file arrived; None when it could not be read.
     Loaded(Option<Arc<CellContent>>),
     /// The dump scrolled. `pane_height` comes from the scrollable itself,
@@ -92,7 +114,13 @@ enum TextView {
     /// Bytes that read as nothing but bytes, so the window shows the byte
     /// view alone: hex digits are not a text rendering of a blob.
     Binary,
-    Shown(String),
+    Shown {
+        text: String,
+        /// The same value laid out, where it turns out to be JSON. Built once
+        /// with the view rather than per frame, and kept beside the original
+        /// because the selector switches between the two at no notice.
+        json: Option<String>,
+    },
     /// Text past [`MAX_TEXT_BYTES`], kept as its length alone — holding the
     /// string would cost the memory without a pane to put it in.
     TooLong(usize),
@@ -103,8 +131,16 @@ impl TextView {
         match value.as_text() {
             None => Self::Binary,
             Some(text) if text.len() > MAX_TEXT_BYTES => Self::TooLong(text.len()),
-            Some(text) => Self::Shown(text),
+            Some(text) => Self::shown(text),
         }
+    }
+
+    fn shown(text: String) -> Self {
+        // The cap is on what the pane lays out, not on what the value holds:
+        // laying a value out makes it larger than the one line it arrived as,
+        // and it is still one widget shaping all of it
+        let json = json_format::pretty(&text).filter(|json| json.len() <= MAX_TEXT_BYTES);
+        Self::Shown { text, json }
     }
 
     /// The text a binary value turns out to hold, if it holds any.
@@ -130,16 +166,44 @@ impl TextView {
             };
         }
         match str::from_utf8(bytes) {
-            Ok(text) if is_readable(text) => Self::Shown(text.to_string()),
+            Ok(text) if is_readable(text) => Self::shown(text.to_string()),
             _ => Self::Binary,
         }
     }
 
-    /// The text the window shows, if it shows any.
-    fn shown(&self) -> Option<&str> {
+    /// The value as it came, if the window shows it at all.
+    fn raw(&self) -> Option<&str> {
         match self {
-            Self::Shown(text) => Some(text),
+            Self::Shown { text, .. } => Some(text),
             _ => None,
+        }
+    }
+
+    /// The value laid out as JSON, where it is JSON.
+    fn json(&self) -> Option<&str> {
+        match self {
+            Self::Shown { json, .. } => json.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The text in the rendering the selector is set to. Falls back to the
+    /// value itself, so a format the view cannot produce leaves the pane
+    /// showing the value rather than nothing.
+    fn in_format(&self, format: TextFormat) -> Option<&str> {
+        match format {
+            TextFormat::Raw => self.raw(),
+            TextFormat::Json => self.json().or_else(|| self.raw()),
+        }
+    }
+
+    /// The rendering a value opens on: JSON where there is JSON to show,
+    /// since a minified value on one line is what the window was opened to
+    /// get away from.
+    fn opening_format(&self) -> TextFormat {
+        match self.json() {
+            Some(_) => TextFormat::Json,
+            None => TextFormat::Raw,
         }
     }
 }
@@ -194,6 +258,8 @@ pub struct CellDetail {
     text: TextView,
     dump: Dump,
     tab: DetailTab,
+    /// Which rendering the text tab is showing.
+    format: TextFormat,
     /// First dump line on screen. The pane renders from here, so a value of
     /// any size costs the same to show.
     first_line: usize,
@@ -224,11 +290,12 @@ impl CellDetail {
 
         Self {
             // A window without a text tab opens on the only one it has
-            tab: if text.shown().is_some() {
+            tab: if text.raw().is_some() {
                 DetailTab::Text
             } else {
                 DetailTab::Hex
             },
+            format: text.opening_format(),
             dump,
             text,
             cell,
@@ -301,15 +368,17 @@ impl CellDetail {
     pub fn update(&mut self, message: DetailMessage) -> Task<Message> {
         match message {
             DetailMessage::SelectTab(tab) => self.tab = tab,
+            DetailMessage::SelectFormat(format) => self.format = format,
             DetailMessage::Loaded(content) => {
                 self.dump = match content {
                     Some(content) => {
                         self.text = TextView::of_bytes(&content.bytes);
+                        self.format = self.text.opening_format();
                         // Bytes that turn out to be text open on it, the same
                         // as a value that arrived as text would: the byte
                         // view was all this window had to offer while they
                         // were still coming
-                        if self.text.shown().is_some() {
+                        if self.text.raw().is_some() {
                             self.tab = DetailTab::Text;
                         }
                         Dump::Ready(content)
@@ -347,7 +416,9 @@ impl CellDetail {
     /// rendering the pane line by line.
     fn clipboard_text(&self) -> Option<String> {
         match (self.tab, &self.dump) {
-            (DetailTab::Text, _) => self.text.shown().map(clipped),
+            // The rendering on show, not the value behind it: what the Copy
+            // button puts on the clipboard is what the window is showing
+            (DetailTab::Text, _) => self.text.in_format(self.format).map(clipped),
             (DetailTab::Hex, Dump::Ready(content)) => {
                 // The classic width, not the window's: a dump on the
                 // clipboard is compared against hexdump and xxd output, and
@@ -367,7 +438,7 @@ impl CellDetail {
     /// so the app knows which of several open windows the event came from.
     pub fn view(&self, window: window::Id) -> Element<'_, Message> {
         let mut tabs = Row::new().spacing(2);
-        if self.text.shown().is_some() {
+        if self.text.raw().is_some() {
             tabs = tabs.push(self.tab_button("Text", DetailTab::Text, window));
         }
         tabs = tabs.push(self.tab_button("Hex", DetailTab::Hex, window));
@@ -385,14 +456,16 @@ impl CellDetail {
             save = save.on_press(Message::SaveCell(window));
         }
 
-        let actions = container(
-            row![self.save_status(), copy, save]
-                .spacing(8)
-                .align_y(Vertical::Center),
-        )
-        .width(Fill)
-        .align_x(Horizontal::Right)
-        .padding(8);
+        // The format selector sits under the pane it changes, on the left of
+        // the row where the buttons that act on what it shows already are
+        let mut controls = Row::new().spacing(8).align_y(Vertical::Center);
+        if let Some(formats) = self.format_selector(window) {
+            controls = controls.push(formats);
+        }
+        let actions = container(controls.push(self.save_status()).push(copy).push(save))
+            .width(Fill)
+            .align_x(Horizontal::Right)
+            .padding(8);
 
         let pane = match self.tab {
             DetailTab::Text => self.text_pane(),
@@ -478,7 +551,7 @@ impl CellDetail {
     fn text_pane(&self) -> Element<'_, Message> {
         scrollable(
             container(
-                text(self.text.shown().unwrap_or_default())
+                text(self.text.in_format(self.format).unwrap_or_default())
                     .size(14)
                     .wrapping(Wrapping::None),
             )
@@ -575,10 +648,34 @@ impl CellDetail {
 
     fn can_copy(&self) -> bool {
         match (self.tab, &self.dump) {
-            (DetailTab::Text, _) => self.text.shown().is_some(),
+            (DetailTab::Text, _) => self.text.raw().is_some(),
             (DetailTab::Hex, Dump::Ready(_)) => true,
             (DetailTab::Hex, _) => false,
         }
+    }
+
+    /// Whether the text tab has more than one way to show this value, which
+    /// is the only case the selector has anything to offer.
+    fn has_format_choice(&self) -> bool {
+        self.tab == DetailTab::Text && self.text.json().is_some()
+    }
+
+    /// Picks how the text tab lays the value out, next to the pane it
+    /// changes. Absent where the value reads one way only, rather than
+    /// offering a choice between a rendering and itself.
+    fn format_selector(&self, window: window::Id) -> Option<Element<'_, Message>> {
+        if !self.has_format_choice() {
+            return None;
+        }
+
+        let buttons = [TextFormat::Raw, TextFormat::Json].map(|format| {
+            choice_button(
+                format.label(),
+                self.format == format,
+                Message::Detail(window, DetailMessage::SelectFormat(format)),
+            )
+        });
+        Some(Row::with_children(buttons).spacing(2).into())
     }
 
     fn tab_button(
@@ -587,13 +684,26 @@ impl CellDetail {
         tab: DetailTab,
         window: window::Id,
     ) -> Element<'_, Message> {
-        let selected = self.tab == tab;
-        button(text(label).size(13))
-            .padding([4, 12])
-            .on_press(Message::Detail(window, DetailMessage::SelectTab(tab)))
-            .style(move |_theme: &Theme, status| tab_style(selected, status))
-            .into()
+        choice_button(
+            label,
+            self.tab == tab,
+            Message::Detail(window, DetailMessage::SelectTab(tab)),
+        )
     }
+}
+
+/// One of a set of choices, the selected one lit. Tabs and formats are the
+/// same gesture on the same window, so they read as the same control.
+fn choice_button(
+    label: &'static str,
+    selected: bool,
+    message: Message,
+) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .padding([4, 12])
+        .on_press(message)
+        .style(move |_theme: &Theme, status| tab_style(selected, status))
+        .into()
 }
 
 /// The clipboard's share of a text value, with a line saying what was left
@@ -747,6 +857,87 @@ mod tests {
         let detail = detail(CellValue::from(&br#"{"id":1}"#[..]));
 
         assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(detail.text.raw(), Some(r#"{"id":1}"#));
+    }
+
+    #[test]
+    fn test_json_opens_laid_out_with_the_original_a_click_away() {
+        // The minified line is what the column holds and what the window was
+        // opened to get away from, so the laid-out form is what it shows
+        let mut detail = detail(CellValue::from(r#"{"id":1,"tags":["a","b"]}"#));
+
+        assert_eq!(detail.format, TextFormat::Json);
+        assert!(detail.has_format_choice());
+        let shown = detail.text.in_format(detail.format).unwrap();
+        assert_eq!(shown, r#"{ "id": 1, "tags": [ "a", "b" ] }"#);
+
+        let _ = detail.update(DetailMessage::SelectFormat(TextFormat::Raw));
+        assert_eq!(
+            detail.text.in_format(detail.format),
+            Some(r#"{"id":1,"tags":["a","b"]}"#)
+        );
+    }
+
+    #[test]
+    fn test_json_too_large_to_lay_out_is_not_offered() {
+        // Laying a value out only makes it longer, and the cap is there
+        // because one widget shapes everything the pane holds
+        let mut minified = String::from("{\"end\":true");
+        while minified.len() < MAX_TEXT_BYTES - 100 {
+            minified.push_str(&format!(",\"key_{}\":1", minified.len()));
+        }
+        minified.push('}');
+        assert!(minified.len() < MAX_TEXT_BYTES);
+        assert!(json_format::pretty(&minified).unwrap().len() > MAX_TEXT_BYTES);
+
+        let detail = detail(CellValue::from(minified));
+
+        assert!(detail.text.json().is_none());
+        assert_eq!(detail.format, TextFormat::Raw);
+        assert!(!detail.has_format_choice());
+    }
+
+    #[test]
+    fn test_text_that_is_not_json_is_offered_no_choice() {
+        // A selector between a value and itself would be a control that does
+        // nothing
+        let detail = detail(CellValue::from("just a value"));
+
+        assert_eq!(detail.format, TextFormat::Raw);
+        assert!(!detail.has_format_choice());
+        assert!(detail.format_selector(window::Id::unique()).is_none());
+    }
+
+    #[test]
+    fn test_the_byte_view_has_no_format_to_pick() {
+        // The dump is the dump whatever the text tab is set to
+        let mut detail = detail(CellValue::from(r#"{"id":1}"#));
+        let _ = detail.update(DetailMessage::SelectTab(DetailTab::Hex));
+
+        assert!(!detail.has_format_choice());
+    }
+
+    #[test]
+    fn test_json_in_a_byte_column_is_laid_out_when_it_arrives() {
+        // The row cache kept only the size, so the window finds out what it
+        // has after the read — and lands on the same view a text cell would
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(32)));
+        let _ = detail.update(loaded(br#"{"event":"click","at":[1,2]}"#.to_vec()));
+
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(detail.format, TextFormat::Json);
+        assert_eq!(
+            detail.text.in_format(TextFormat::Json),
+            Some(r#"{ "event": "click", "at": [ 1, 2 ] }"#)
+        );
+    }
+
+    #[test]
+    fn test_copy_takes_the_rendering_on_show() {
+        let mut detail = detail(CellValue::from(r#"{"id":1}"#));
+        assert_eq!(detail.clipboard_text(), Some(r#"{ "id": 1 }"#.to_string()));
+
+        let _ = detail.update(DetailMessage::SelectFormat(TextFormat::Raw));
         assert_eq!(detail.clipboard_text(), Some(r#"{"id":1}"#.to_string()));
     }
 
@@ -782,10 +973,7 @@ mod tests {
         let _ = detail.update(loaded(json.clone()));
 
         assert_eq!(detail.tab, DetailTab::Text);
-        assert_eq!(
-            detail.clipboard_text(),
-            Some(String::from_utf8(json).unwrap())
-        );
+        assert_eq!(detail.text.raw(), Some(str::from_utf8(&json).unwrap()));
     }
 
     #[test]
