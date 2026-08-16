@@ -3,7 +3,7 @@ use crate::cell_save::{SaveError, SaveOutcome};
 use crate::data_source::{CellContent, CellExtent};
 use crate::hex_dump::LineLayout;
 use crate::virtual_scroll::VirtualScroll;
-use crate::{hex_dump, json_format, xml_format, Message};
+use crate::{gzip, hex_dump, json_format, xml_format, Message};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -62,6 +62,14 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// shows the ones past it, unformatted.
 const MAX_FORMAT_BYTES: usize = MAX_TEXT_BYTES / 2;
 
+/// Most a compressed value will be allowed to become.
+///
+/// A ratio is not a size: a few kilobytes of gzip can name a gigabyte, and it
+/// is the thread every window shares that would be inflating it. Far past what
+/// the text view holds, because the byte view can show a value this big, and a
+/// document worth reading is often larger than the pane's own cap.
+const MAX_INFLATED_BYTES: usize = 64 * 1024 * 1024;
+
 /// The mark a value may open with to say that it is UTF-8.
 ///
 /// Encoding, not content: it is what a writer put in front of the value, not
@@ -102,6 +110,24 @@ impl TextFormat {
     }
 }
 
+/// Which bytes the byte view is dumping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpSource {
+    /// The bytes the file holds.
+    Original,
+    /// The same value uncompressed.
+    Ungzipped,
+}
+
+impl DumpSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Ungzipped => "Ungzipped",
+        }
+    }
+}
+
 /// Something that happened in a detail window.
 ///
 /// One message type for the whole window, so the app routes by window id in
@@ -110,6 +136,7 @@ impl TextFormat {
 pub enum DetailMessage {
     SelectTab(DetailTab),
     SelectFormat(TextFormat),
+    SelectDump(DumpSource),
     /// Content read from the file arrived; None when it could not be read.
     Loaded(Option<Arc<CellContent>>),
     /// The dump scrolled. `pane_height` comes from the scrollable itself,
@@ -318,6 +345,19 @@ fn is_readable(text: &str) -> bool {
         .any(|char| char.is_control() && !matches!(char, '\t' | '\n' | '\r'))
 }
 
+/// What a value's bytes turn out to hold: the text to show, and — where they
+/// had to be uncompressed to find it — the bytes that text was read from.
+///
+/// Compression is looked through rather than reported: a gzipped document is
+/// the document, and a window that stopped at the gzip would be showing the
+/// envelope instead of the letter.
+fn read_content(bytes: &[u8]) -> (TextView, Option<Arc<Vec<u8>>>) {
+    match gzip::inflate(bytes, MAX_INFLATED_BYTES) {
+        Some(inflated) => (TextView::of_bytes(&inflated), Some(Arc::new(inflated))),
+        None => (TextView::of_bytes(bytes), None),
+    }
+}
+
 /// The value's bytes, or why they are not here.
 enum Dump {
     /// Held as bytes, not as dump text: the text is four times the size, and
@@ -340,9 +380,15 @@ pub struct CellDetail {
     cell: CellRef,
     text: TextView,
     dump: Dump,
+    /// The value uncompressed, where it turned out to be a gzip stream. Kept
+    /// beside the bytes the file holds rather than in place of them: the text
+    /// is read from here, and the byte view offers both.
+    inflated: Option<Arc<Vec<u8>>>,
     tab: DetailTab,
     /// Which rendering the text tab is showing.
     format: TextFormat,
+    /// Which bytes the byte view is showing.
+    dump_of: DumpSource,
     /// First dump line on screen. The pane renders from here, so a value of
     /// any size costs the same to show.
     first_line: usize,
@@ -366,9 +412,9 @@ impl CellDetail {
         // What a byte column holds is the only thing that says whether it is
         // text; bytes still on their way from the file get asked once they
         // arrive
-        let text = match (&cell.value, &dump) {
-            (CellValue::Bytes(_), Dump::Ready(content)) => TextView::of_bytes(&content.bytes),
-            _ => TextView::of(&cell.value),
+        let (text, inflated) = match (&cell.value, &dump) {
+            (CellValue::Bytes(_), Dump::Ready(content)) => read_content(&content.bytes),
+            _ => (TextView::of(&cell.value), None),
         };
 
         Self {
@@ -379,7 +425,11 @@ impl CellDetail {
                 DetailTab::Hex
             },
             format: text.opening_format(),
+            // The byte view opens on the bytes the cell holds: that is what it
+            // is for, and the uncompressed ones are a click away
+            dump_of: DumpSource::Original,
             dump,
+            inflated,
             text,
             cell,
             first_line: 0,
@@ -440,22 +490,49 @@ impl CellDetail {
         )
     }
 
-    /// Bytes the dump has to show, zero until they arrive.
-    fn len(&self) -> usize {
-        match &self.dump {
-            Dump::Ready(content) => content.bytes.len(),
-            _ => 0,
+    /// The bytes the byte view is showing: what the file holds, or what they
+    /// uncompress to when the selector is set to that.
+    fn dump_bytes(&self) -> Option<&[u8]> {
+        let Dump::Ready(content) = &self.dump else {
+            return None;
+        };
+        match (self.dump_of, &self.inflated) {
+            (DumpSource::Ungzipped, Some(inflated)) => Some(inflated),
+            _ => Some(&content.bytes),
         }
     }
 
-    pub fn update(&mut self, message: DetailMessage) -> Task<Message> {
+    /// Bytes the dump has to show, zero until they arrive.
+    fn len(&self) -> usize {
+        self.dump_bytes().map_or(0, <[u8]>::len)
+    }
+
+    /// `window` is this window's own id, which a control that has to move the
+    /// dump needs in order to name it.
+    pub fn update(&mut self, window: window::Id, message: DetailMessage) -> Task<Message> {
         match message {
             DetailMessage::SelectTab(tab) => self.tab = tab,
             DetailMessage::SelectFormat(format) => self.format = format,
+            DetailMessage::SelectDump(source) => {
+                self.dump_of = source;
+                // The two are different lengths, so every line is somewhere
+                // else on the strip. Reading resumes from the top rather than
+                // from wherever the old byte count put the viewport
+                self.first_line = 0;
+                return operation::scroll_to(
+                    dump_id(window),
+                    AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some(0.0),
+                    },
+                );
+            }
             DetailMessage::Loaded(content) => {
                 self.dump = match content {
                     Some(content) => {
-                        self.text = TextView::of_bytes(&content.bytes);
+                        let (text, inflated) = read_content(&content.bytes);
+                        self.text = text;
+                        self.inflated = inflated;
                         self.format = self.text.opening_format();
                         // Bytes that turn out to be text open on it, the same
                         // as a value that arrived as text would: the byte
@@ -474,8 +551,8 @@ impl CellDetail {
                 pane_height,
             } => {
                 self.pane_height = pane_height;
-                if let Dump::Ready(content) = &self.dump {
-                    self.first_line = self.scroll(content.bytes.len()).row_at(offset.max(0.0) as f64);
+                if self.dump_bytes().is_some() {
+                    self.first_line = self.scroll(self.len()).row_at(offset.max(0.0) as f64);
                 }
             }
             DetailMessage::Copy => {
@@ -502,16 +579,14 @@ impl CellDetail {
             // The rendering on show, not the value behind it: what the Copy
             // button puts on the clipboard is what the window is showing
             (DetailTab::Text, _) => self.text.in_format(self.format).map(clipped),
-            (DetailTab::Hex, Dump::Ready(content)) => {
+            (DetailTab::Hex, Dump::Ready(_)) => {
                 // The classic width, not the window's: a dump on the
                 // clipboard is compared against hexdump and xxd output, and
                 // one whose lines depend on how wide a window happened to be
                 // lines up with neither
-                Some(hex_dump::dump(
-                    &content.bytes,
-                    MAX_CLIPBOARD_BYTES,
-                    LineLayout::CLASSIC,
-                ))
+                self.dump_bytes().map(|bytes| {
+                    hex_dump::dump(bytes, MAX_CLIPBOARD_BYTES, LineLayout::CLASSIC)
+                })
             }
             (DetailTab::Hex, _) => None,
         }
@@ -539,11 +614,13 @@ impl CellDetail {
             save = save.on_press(Message::SaveCell(window));
         }
 
-        // The format selector sits under the pane it changes, on the left of
-        // the row where the buttons that act on what it shows already are
+        // The selector sits under the pane it changes, on the left of the row
+        // where the buttons that act on what it shows already are. One tab,
+        // one selector: the text tab picks a rendering, the byte tab picks
+        // which bytes
         let mut controls = Row::new().spacing(8).align_y(Vertical::Center);
-        if let Some(formats) = self.format_selector(window) {
-            controls = controls.push(formats);
+        if let Some(selector) = self.pane_selector(window) {
+            controls = controls.push(selector);
         }
         let actions = container(controls.push(self.save_status()).push(copy).push(save))
             .width(Fill)
@@ -651,12 +728,11 @@ impl CellDetail {
     /// The dump, rendered a screenful at a time against a scroll strip sized
     /// for the whole value, so a gigabyte scrolls as cheaply as a kilobyte.
     fn hex_pane(&self, window: window::Id) -> Element<'_, Message> {
-        let content = match &self.dump {
-            Dump::Ready(content) => content,
-            Dump::Loading => return status("Reading the value from the file…"),
-            Dump::Unavailable => return status("This value could not be read."),
+        let bytes = match (&self.dump, self.dump_bytes()) {
+            (Dump::Ready(_), Some(bytes)) => bytes,
+            (Dump::Loading, _) => return status("Reading the value from the file…"),
+            _ => return status("This value could not be read."),
         };
-        let bytes = &content.bytes;
 
         let scroll = self.scroll(bytes.len());
         let total_lines = hex_dump::line_count(bytes.len(), self.layout);
@@ -743,9 +819,22 @@ impl CellDetail {
         self.tab == DetailTab::Text && self.text.formatted().is_some()
     }
 
-    /// Picks how the text tab lays the value out, next to the pane it
-    /// changes. Absent where the value reads one way only, rather than
-    /// offering a choice between a rendering and itself.
+    /// Whether the byte view has a second set of bytes to offer, which it
+    /// does when the value turned out to be compressed.
+    fn has_dump_choice(&self) -> bool {
+        self.tab == DetailTab::Hex && self.inflated.is_some()
+    }
+
+    /// Picks what the tab on show is showing: which rendering of the text, or
+    /// which bytes. Absent where the value can be shown one way only, rather
+    /// than offering a choice between something and itself.
+    fn pane_selector(&self, window: window::Id) -> Option<Element<'_, Message>> {
+        match self.tab {
+            DetailTab::Text => self.format_selector(window),
+            DetailTab::Hex => self.dump_selector(window),
+        }
+    }
+
     fn format_selector(&self, window: window::Id) -> Option<Element<'_, Message>> {
         if !self.has_format_choice() {
             return None;
@@ -757,6 +846,21 @@ impl CellDetail {
                 format.label(),
                 self.format == format,
                 Message::Detail(window, DetailMessage::SelectFormat(format)),
+            )
+        });
+        Some(Row::with_children(buttons).spacing(2).into())
+    }
+
+    fn dump_selector(&self, window: window::Id) -> Option<Element<'_, Message>> {
+        if !self.has_dump_choice() {
+            return None;
+        }
+
+        let buttons = [DumpSource::Original, DumpSource::Ungzipped].map(|source| {
+            choice_button(
+                source.label(),
+                self.dump_of == source,
+                Message::Detail(window, DetailMessage::SelectDump(source)),
             )
         });
         Some(Row::with_children(buttons).spacing(2).into())
@@ -907,7 +1011,7 @@ mod tests {
     /// Scroll the dump so `line` is the first one on screen.
     fn scroll_to_line(detail: &mut CellDetail, line: usize) {
         let offset = detail.scroll(detail.len()).offset_of(line);
-        let _ = detail.update(DetailMessage::Scrolled {
+        let _ = detail.update(window::Id::unique(), DetailMessage::Scrolled {
             offset,
             pane_height: 400.0,
         });
@@ -955,7 +1059,7 @@ mod tests {
         let shown = detail.text.in_format(detail.format).unwrap();
         assert_eq!(shown, r#"{ "id": 1, "tags": [ "a", "b" ] }"#);
 
-        let _ = detail.update(DetailMessage::SelectFormat(TextFormat::Raw));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectFormat(TextFormat::Raw));
         assert_eq!(
             detail.text.in_format(detail.format),
             Some(r#"{"id":1,"tags":["a","b"]}"#)
@@ -1022,11 +1126,113 @@ mod tests {
         assert_eq!(detail.text.formatted().map(|(format, _)| format), Some(TextFormat::Xml));
         assert!(detail.text.in_format(TextFormat::Xml).unwrap().lines().count() > 1);
 
-        let _ = detail.update(DetailMessage::SelectFormat(TextFormat::Raw));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectFormat(TextFormat::Raw));
         assert_eq!(
             detail.text.in_format(detail.format),
             Some(r#"<?xml version="1.0"?><root><item id="1">first</item></root>"#)
         );
+    }
+
+    fn gzipped(bytes: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn test_a_compressed_document_is_read_as_the_document() {
+        // The gzip is the envelope; what the window was opened on is the
+        // letter, laid out like any other
+        let document = br#"<?xml version="1.0"?><a>text</a>"#;
+        let stream = gzipped(document);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(stream.len())));
+
+        let _ = detail.update(window::Id::unique(), loaded(stream));
+
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(detail.format, TextFormat::Xml);
+        assert_eq!(detail.text.raw(), Some(str::from_utf8(document).unwrap()));
+    }
+
+    #[test]
+    fn test_a_compressed_value_carries_its_encoding_too() {
+        // Gzip, then UTF-16, then a document: each layer is looked through in
+        // turn, which only works if they compose
+        let stream = gzipped(&utf16(r#"<?xml version="1.0"?><a>text</a>"#, true));
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(stream.len())));
+
+        let _ = detail.update(window::Id::unique(), loaded(stream));
+
+        assert_eq!(detail.format, TextFormat::Xml);
+        assert!(detail.text.raw().unwrap().starts_with("<?xml"));
+    }
+
+    #[test]
+    fn test_the_byte_view_offers_both_sets_of_bytes() {
+        let document = b"hello, compressed world";
+        let stream = gzipped(document);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(stream.len())));
+        let _ = detail.update(window::Id::unique(), loaded(stream.clone()));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectTab(DetailTab::Hex));
+
+        // What the cell holds is what the byte view opens on
+        assert!(detail.has_dump_choice());
+        assert_eq!(detail.dump_bytes(), Some(stream.as_slice()));
+        assert_eq!(detail.len(), stream.len());
+
+        let _ = detail.update(
+            window::Id::unique(),
+            DetailMessage::SelectDump(DumpSource::Ungzipped),
+        );
+
+        assert_eq!(detail.dump_bytes(), Some(document.as_slice()));
+        // And it is the uncompressed bytes that get dumped: `hello`
+        assert!(detail.clipboard_text().unwrap().contains("68 65 6c 6c 6f"));
+    }
+
+    #[test]
+    fn test_switching_bytes_starts_the_dump_again_from_the_top() {
+        // The two are different lengths, so the line the viewport was showing
+        // is somewhere else entirely on the new strip
+        let stream = gzipped(&vec![b'x'; 100_000]);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(stream.len())));
+        let _ = detail.update(window::Id::unique(), loaded(stream));
+        scroll_to_line(&mut detail, 20);
+        assert_eq!(detail.first_line, 20);
+
+        let _ = detail.update(
+            window::Id::unique(),
+            DetailMessage::SelectDump(DumpSource::Ungzipped),
+        );
+
+        assert_eq!(detail.first_line, 0);
+    }
+
+    #[test]
+    fn test_a_value_that_is_not_compressed_is_offered_no_choice() {
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(8)));
+        let _ = detail.update(window::Id::unique(), loaded(b"plain text".to_vec()));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectTab(DetailTab::Hex));
+
+        assert!(detail.inflated.is_none());
+        assert!(!detail.has_dump_choice());
+        assert!(detail.dump_selector(window::Id::unique()).is_none());
+    }
+
+    #[test]
+    fn test_a_compressed_value_that_would_not_fit_stays_compressed() {
+        // A ratio is not a size, and the window will not inflate a value it
+        // has nowhere to put
+        let stream = gzipped(&vec![0u8; MAX_INFLATED_BYTES + 1]);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(stream.len())));
+
+        let _ = detail.update(window::Id::unique(), loaded(stream));
+
+        assert!(detail.inflated.is_none());
+        assert_eq!(detail.tab, DetailTab::Hex);
     }
 
     #[test]
@@ -1037,7 +1243,7 @@ mod tests {
         bytes.extend_from_slice(br#"<?xml version="1.0"?><a>text</a>"#);
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
 
-        let _ = detail.update(loaded(bytes));
+        let _ = detail.update(window::Id::unique(), loaded(bytes));
 
         assert_eq!(detail.tab, DetailTab::Text);
         assert_eq!(detail.format, TextFormat::Xml);
@@ -1069,7 +1275,7 @@ mod tests {
             let bytes = utf16(r#"<?xml version="1.0"?><a>text</a>"#, little_endian);
             let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
 
-            let _ = detail.update(loaded(bytes));
+            let _ = detail.update(window::Id::unique(), loaded(bytes));
 
             assert_eq!(detail.tab, DetailTab::Text, "little_endian={}", little_endian);
             assert_eq!(detail.format, TextFormat::Xml);
@@ -1083,7 +1289,7 @@ mod tests {
         let bytes = utf16("héllo → 世界", true);
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
 
-        let _ = detail.update(loaded(bytes));
+        let _ = detail.update(window::Id::unique(), loaded(bytes));
 
         assert_eq!(detail.text.raw(), Some("héllo → 世界"));
     }
@@ -1106,7 +1312,7 @@ mod tests {
         bytes.extend_from_slice(&[0x3C, 0x00, 0x00, 0x00]);
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
 
-        let _ = detail.update(loaded(bytes));
+        let _ = detail.update(window::Id::unique(), loaded(bytes));
 
         assert!(matches!(detail.text, TextView::Binary));
     }
@@ -1117,9 +1323,9 @@ mod tests {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(br#"{"id":1}"#);
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
-        let _ = detail.update(loaded(bytes));
+        let _ = detail.update(window::Id::unique(), loaded(bytes));
 
-        let _ = detail.update(DetailMessage::SelectTab(DetailTab::Hex));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectTab(DetailTab::Hex));
         assert!(detail.clipboard_text().unwrap().contains("ef bb bf"));
     }
 
@@ -1146,7 +1352,7 @@ mod tests {
     fn test_the_byte_view_has_no_format_to_pick() {
         // The dump is the dump whatever the text tab is set to
         let mut detail = detail(CellValue::from(r#"{"id":1}"#));
-        let _ = detail.update(DetailMessage::SelectTab(DetailTab::Hex));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectTab(DetailTab::Hex));
 
         assert!(!detail.has_format_choice());
     }
@@ -1156,7 +1362,7 @@ mod tests {
         // The row cache kept only the size, so the window finds out what it
         // has after the read — and lands on the same view a text cell would
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(32)));
-        let _ = detail.update(loaded(br#"{"event":"click","at":[1,2]}"#.to_vec()));
+        let _ = detail.update(window::Id::unique(), loaded(br#"{"event":"click","at":[1,2]}"#.to_vec()));
 
         assert_eq!(detail.tab, DetailTab::Text);
         assert_eq!(detail.format, TextFormat::Json);
@@ -1171,7 +1377,7 @@ mod tests {
         let mut detail = detail(CellValue::from(r#"{"id":1}"#));
         assert_eq!(detail.clipboard_text(), Some(r#"{ "id": 1 }"#.to_string()));
 
-        let _ = detail.update(DetailMessage::SelectFormat(TextFormat::Raw));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectFormat(TextFormat::Raw));
         assert_eq!(detail.clipboard_text(), Some(r#"{"id":1}"#.to_string()));
     }
 
@@ -1204,7 +1410,7 @@ mod tests {
         assert_eq!(detail.tab, DetailTab::Hex);
 
         let json = br#"{"event":"click","x":10}"#.to_vec();
-        let _ = detail.update(loaded(json.clone()));
+        let _ = detail.update(window::Id::unique(), loaded(json.clone()));
 
         assert_eq!(detail.tab, DetailTab::Text);
         assert_eq!(detail.text.raw(), Some(str::from_utf8(&json).unwrap()));
@@ -1215,7 +1421,7 @@ mod tests {
         // A PNG header: not UTF-8, and nothing in front of it claiming an
         // encoding it should be read in
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(4)));
-        let _ = detail.update(loaded(vec![0x89, 0x50, 0x4e, 0x47]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0x89, 0x50, 0x4e, 0x47]));
 
         assert_eq!(detail.tab, DetailTab::Hex);
         assert!(matches!(detail.text, TextView::Binary));
@@ -1229,7 +1435,7 @@ mod tests {
         bytes.extend("é".repeat(MAX_TEXT_BYTES / 2).into_bytes());
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
 
-        let _ = detail.update(loaded(bytes));
+        let _ = detail.update(window::Id::unique(), loaded(bytes));
 
         assert!(matches!(detail.text, TextView::TooLong(_)));
         assert!(detail.long_text_notice().is_some());
@@ -1241,7 +1447,7 @@ mod tests {
     fn test_number_dumps_big_endian_at_its_own_width() {
         // A number opens on its text tab; the dump is the other one
         let mut detail = detail(CellValue::from(1i32));
-        let _ = detail.update(DetailMessage::SelectTab(DetailTab::Hex));
+        let _ = detail.update(window::Id::unique(), DetailMessage::SelectTab(DetailTab::Hex));
 
         let dump = detail.clipboard_text().unwrap();
         assert!(dump.starts_with("00000000  00 00 00 01 "), "{}", dump);
@@ -1254,7 +1460,7 @@ mod tests {
         // Nothing to copy until the bytes arrive
         assert!(!detail.can_copy());
 
-        let _ = detail.update(loaded(vec![0xff; 3]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0xff; 3]));
         assert!(detail.can_copy());
         assert!(detail.clipboard_text().unwrap().contains("ff ff ff "));
     }
@@ -1262,7 +1468,7 @@ mod tests {
     #[test]
     fn test_unreadable_value_says_so() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(64)));
-        let _ = detail.update(DetailMessage::Loaded(None));
+        let _ = detail.update(window::Id::unique(), DetailMessage::Loaded(None));
         assert!(matches!(detail.dump, Dump::Unavailable));
         assert!(!detail.can_copy());
     }
@@ -1270,7 +1476,7 @@ mod tests {
     #[test]
     fn test_a_whole_value_gets_no_truncation_notice() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(3)));
-        let _ = detail.update(loaded(vec![0u8; 3]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; 3]));
         assert!(detail.truncation_notice().is_none());
     }
 
@@ -1278,7 +1484,7 @@ mod tests {
     fn test_a_capped_value_says_what_was_left_out() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
         // Standing in for a value past the cap, which no test should allocate
-        let _ = detail.update(DetailMessage::Loaded(Some(Arc::new(CellContent {
+        let _ = detail.update(window::Id::unique(), DetailMessage::Loaded(Some(Arc::new(CellContent {
             bytes: vec![0u8; MAX_CELL_BYTES / 1024],
             total_len: MAX_CELL_BYTES * 3,
         }))));
@@ -1304,7 +1510,7 @@ mod tests {
         assert!(matches!(detail.save, SaveState::Busy));
 
         let path = PathBuf::from("/tmp/value.txt");
-        let _ = detail.update(DetailMessage::Saved(SaveOutcome::Written(path.clone())));
+        let _ = detail.update(window::Id::unique(), DetailMessage::Saved(SaveOutcome::Written(path.clone())));
 
         assert!(matches!(&detail.save, SaveState::Written(saved) if saved == &path));
     }
@@ -1314,7 +1520,7 @@ mod tests {
         let mut detail = detail(CellValue::from("value"));
         detail.saving();
 
-        let _ = detail.update(DetailMessage::Saved(SaveOutcome::Cancelled));
+        let _ = detail.update(window::Id::unique(), DetailMessage::Saved(SaveOutcome::Cancelled));
 
         assert!(matches!(detail.save, SaveState::Idle));
     }
@@ -1322,7 +1528,7 @@ mod tests {
     #[test]
     fn test_a_failed_save_says_so() {
         let mut detail = detail(CellValue::from("value"));
-        let _ = detail.update(DetailMessage::Saved(SaveOutcome::Failed(
+        let _ = detail.update(window::Id::unique(), DetailMessage::Saved(SaveOutcome::Failed(
             SaveError::Unavailable,
         )));
 
@@ -1332,7 +1538,7 @@ mod tests {
     #[test]
     fn test_clipboard_stops_at_the_cap() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
-        let _ = detail.update(loaded(vec![0u8; MAX_CLIPBOARD_BYTES + 1]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; MAX_CLIPBOARD_BYTES + 1]));
 
         let copied = detail.clipboard_text().unwrap();
         assert_eq!(copied.lines().last(), Some("… 1 more bytes not shown"));
@@ -1398,11 +1604,11 @@ mod tests {
     fn test_scrolling_moves_the_rendered_window() {
         // A blob far past what any screen could hold at once
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
-        let _ = detail.update(loaded(vec![0u8; 1_000_000]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; 1_000_000]));
 
         let target = 30_000;
         let offset = detail.scroll(1_000_000).offset_of(target);
-        let _ = detail.update(DetailMessage::Scrolled {
+        let _ = detail.update(window::Id::unique(), DetailMessage::Scrolled {
             offset,
             pane_height: 400.0,
         });
@@ -1441,7 +1647,7 @@ mod tests {
         // Not yet room for another pair of groups, and the dump should still
         // follow the edge being dragged rather than sit there until it is
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
-        let _ = detail.update(loaded(vec![0u8; 100_000]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; 100_000]));
         let _ = detail.resized(window::Id::unique(), Size::new(700.0, 460.0));
         scroll_to_line(&mut detail, 1_000);
 
@@ -1457,7 +1663,7 @@ mod tests {
     #[test]
     fn test_the_copied_dump_keeps_the_classic_width() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
-        let _ = detail.update(loaded(vec![0u8; 64]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; 64]));
         let _ = detail.resized(window::Id::unique(), Size::new(1400.0, 460.0));
         assert!(detail.layout.bytes() > LineLayout::CLASSIC.bytes());
 
@@ -1469,12 +1675,12 @@ mod tests {
     #[test]
     fn test_a_resize_keeps_the_byte_on_top_of_the_dump() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
-        let _ = detail.update(loaded(vec![0u8; 100_000]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; 100_000]));
 
         // Somewhere down the dump, which is where a width change would
         // otherwise land the reader on a different byte entirely
         let offset = detail.scroll(100_000).offset_of(1_000);
-        let _ = detail.update(DetailMessage::Scrolled {
+        let _ = detail.update(window::Id::unique(), DetailMessage::Scrolled {
             offset,
             pane_height: 400.0,
         });
@@ -1495,7 +1701,7 @@ mod tests {
     #[test]
     fn test_the_rendered_block_holds_still_while_scrolling_within_it() {
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(0)));
-        let _ = detail.update(loaded(vec![0u8; 100_000]));
+        let _ = detail.update(window::Id::unique(), loaded(vec![0u8; 100_000]));
         let total = hex_dump::line_count(100_000, detail.layout);
 
         scroll_to_line(&mut detail, 100);
@@ -1533,7 +1739,7 @@ mod tests {
     #[test]
     fn test_the_pane_reports_its_own_height() {
         let mut detail = detail(CellValue::from("value"));
-        let _ = detail.update(DetailMessage::Scrolled {
+        let _ = detail.update(window::Id::unique(), DetailMessage::Scrolled {
             offset: 0.0,
             pane_height: 1.5 * ASSUMED_PANE_HEIGHT,
         });

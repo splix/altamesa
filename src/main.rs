@@ -6,6 +6,7 @@ mod cell_save;
 mod columns;
 mod csv_source;
 mod data_source;
+mod gzip;
 mod hex_dump;
 mod json_format;
 mod parquet_source;
@@ -375,7 +376,7 @@ impl App {
             // The window may already be closed, and a load that finishes
             // after it then has nothing to report to
             Message::Detail(window, message) => match self.details.get_mut(&window) {
-                Some(detail) => detail.update(message),
+                Some(detail) => detail.update(window, message),
                 None => Task::none(),
             },
             Message::WindowClosed(window) => {
