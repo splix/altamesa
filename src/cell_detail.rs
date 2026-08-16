@@ -191,14 +191,24 @@ impl TextView {
         // out either way, and every window in the app shares the thread that
         // would be walking a gigabyte to find that out
         if bytes.len() > MAX_TEXT_BYTES {
-            return match decode_head(&bytes[..MAX_TEXT_BYTES]) {
-                Some(head) if is_readable(head) => Self::TooLong(bytes.len()),
-                _ => Self::Binary,
+            let head = &bytes[..MAX_TEXT_BYTES];
+            let reads_as_text = match decode_head(head) {
+                Some(text) => is_readable(text),
+                None => decode_utf16(head).is_some_and(|text| is_readable(&text)),
+            };
+            return match reads_as_text {
+                true => Self::TooLong(bytes.len()),
+                false => Self::Binary,
             };
         }
         match str::from_utf8(bytes) {
             Ok(text) if is_readable(text) => Self::shown(text.to_string()),
-            _ => Self::Binary,
+            // Not UTF-8, which is most of what a byte column holds — but a
+            // value that says it is UTF-16 gets read on its own terms
+            _ => match decode_utf16(bytes) {
+                Some(text) if is_readable(&text) => Self::shown(text),
+                _ => Self::Binary,
+            },
         }
     }
 
@@ -265,6 +275,35 @@ fn decode_head(bytes: &[u8]) -> Option<&str> {
         }
         Err(_) => None,
     }
+}
+
+/// The text a value holds when a byte-order mark says it is UTF-16, or None
+/// for anything else.
+///
+/// The mark is the whole reason this is attempted. UTF-16 text and binary are
+/// alike enough that guessing between them would turn blobs into mojibake,
+/// and the mark settles the one thing about UTF-16 that the text itself
+/// cannot say: which end of a pair comes first. Windows tooling writes XML
+/// this way, which is how it reaches a blob column.
+///
+/// The mark is dropped with the encoding it describes, and a trailing odd
+/// byte is ignored the same way [`decode_head`] ignores a split character:
+/// where a truncated value ends says nothing about what it is.
+fn decode_utf16(bytes: &[u8]) -> Option<String> {
+    let (little_endian, body) = match bytes {
+        [0xFF, 0xFE, body @ ..] => (true, body),
+        [0xFE, 0xFF, body @ ..] => (false, body),
+        _ => return None,
+    };
+
+    let units = body.chunks_exact(2).map(|pair| {
+        let pair = [pair[0], pair[1]];
+        match little_endian {
+            true => u16::from_le_bytes(pair),
+            false => u16::from_be_bytes(pair),
+        }
+    });
+    char::decode_utf16(units).collect::<Result<String, _>>().ok()
 }
 
 /// Whether text is text to read, rather than bytes that happen to decode.
@@ -1006,6 +1045,72 @@ mod tests {
         assert!(detail.text.raw().unwrap().starts_with("<?xml"), "{:?}", detail.text.raw());
     }
 
+    /// `text` encoded the way Windows tooling writes a document: a mark, then
+    /// two bytes per unit.
+    fn utf16(text: &str, little_endian: bool) -> Vec<u8> {
+        let mark: u16 = 0xFEFF;
+        std::iter::once(mark)
+            .chain(text.encode_utf16())
+            .flat_map(|unit| {
+                let bytes = match little_endian {
+                    true => unit.to_le_bytes(),
+                    false => unit.to_be_bytes(),
+                };
+                bytes.into_iter()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_utf16_xml_reads_as_the_document_it_is() {
+        // Every second byte is a NUL, so the value looks like binary until
+        // the mark in front of it is taken at its word
+        for little_endian in [true, false] {
+            let bytes = utf16(r#"<?xml version="1.0"?><a>text</a>"#, little_endian);
+            let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
+
+            let _ = detail.update(loaded(bytes));
+
+            assert_eq!(detail.tab, DetailTab::Text, "little_endian={}", little_endian);
+            assert_eq!(detail.format, TextFormat::Xml);
+            assert!(detail.text.raw().unwrap().starts_with("<?xml"));
+        }
+    }
+
+    #[test]
+    fn test_utf16_text_keeps_the_characters_that_needed_it() {
+        // The reason a writer reaches for UTF-16 in the first place
+        let bytes = utf16("héllo → 世界", true);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
+
+        let _ = detail.update(loaded(bytes));
+
+        assert_eq!(detail.text.raw(), Some("héllo → 世界"));
+    }
+
+    #[test]
+    fn test_bytes_without_a_mark_are_not_read_as_utf16() {
+        // Half of every blob would decode into something, and a viewer that
+        // showed it would be inventing text the value does not hold
+        let detail = detail(CellValue::Bytes(CellBytes::Inline(vec![0x3C, 0x00, 0x3F, 0x00])));
+
+        assert!(matches!(detail.text, TextView::Binary));
+        assert_eq!(detail.tab, DetailTab::Hex);
+    }
+
+    #[test]
+    fn test_utf32_does_not_pass_itself_off_as_utf16() {
+        // It opens with the same two bytes; what follows reads as NULs, which
+        // is what tells text from bytes that happen to decode
+        let mut bytes = vec![0xFF, 0xFE, 0x00, 0x00];
+        bytes.extend_from_slice(&[0x3C, 0x00, 0x00, 0x00]);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
+
+        let _ = detail.update(loaded(bytes));
+
+        assert!(matches!(detail.text, TextView::Binary));
+    }
+
     #[test]
     fn test_a_byte_order_mark_leaves_the_bytes_alone() {
         // The byte view is about the bytes, and a save writes the file's own
@@ -1107,8 +1212,10 @@ mod tests {
 
     #[test]
     fn test_bytes_read_from_the_file_stay_binary_when_they_are() {
+        // A PNG header: not UTF-8, and nothing in front of it claiming an
+        // encoding it should be read in
         let mut detail = detail(CellValue::Bytes(CellBytes::Size(4)));
-        let _ = detail.update(loaded(vec![0xff, 0xfe, 0x00, 0x01]));
+        let _ = detail.update(loaded(vec![0x89, 0x50, 0x4e, 0x47]));
 
         assert_eq!(detail.tab, DetailTab::Hex);
         assert!(matches!(detail.text, TextView::Binary));
