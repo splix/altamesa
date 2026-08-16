@@ -139,8 +139,8 @@ impl ParquetDataSource {
         let expected = up_to - from;
         let mut rows = Vec::with_capacity(expected);
         for batch in reader {
-            match batch.and_then(|batch| append_batch(&batch, &mut rows)) {
-                Ok(()) => {}
+            match batch {
+                Ok(batch) => append_batch(&batch, &mut rows),
                 Err(e) => {
                     tracing::warn!(%e, from, up_to, "failed to decode parquet batch, padding window with error rows");
                     break;
@@ -317,13 +317,28 @@ fn merge_failed(a: Option<Range<usize>>, b: Option<Range<usize>>) -> Option<Rang
 }
 
 /// Convert a batch to cell rows and append them to `rows`.
-fn append_batch(batch: &RecordBatch, rows: &mut Vec<Row>) -> Result<(), ArrowError> {
+fn append_batch(batch: &RecordBatch, rows: &mut Vec<Row>) {
     let options = FormatOptions::default();
+    // A column arrow will not format is that column's problem. Giving up on
+    // the batch instead costs every other column in the file, which is a whole
+    // table of rows reading `<decode error>` because one of them held a type
+    // this build cannot render
     let formatters: Vec<CellFormatter> = batch
         .columns()
         .iter()
-        .map(|column| CellFormatter::new(column, &options))
-        .collect::<Result<_, _>>()?;
+        .zip(batch.schema().fields())
+        .map(|(column, field)| {
+            CellFormatter::new(column, &options).unwrap_or_else(|e| {
+                tracing::warn!(
+                    %e,
+                    column = field.name(),
+                    data_type = %column.data_type(),
+                    "column has no formatter, showing it as unreadable"
+                );
+                CellFormatter::Unreadable
+            })
+        })
+        .collect();
 
     // One buffer for the whole batch: the columns that render through
     // Display would otherwise allocate a String per cell, only to copy it
@@ -332,8 +347,6 @@ fn append_batch(batch: &RecordBatch, rows: &mut Vec<Row>) -> Result<(), ArrowErr
     for row in 0..batch.num_rows() {
         rows.push(formatters.iter().map(|f| f.cell(row, &mut text)).collect());
     }
-
-    Ok(())
 }
 
 /// How one column turns its values into cells.
@@ -361,6 +374,9 @@ enum CellFormatter<'a> {
     UInt(UInt64Array),
     Float32(Float32Array),
     Float64(Float64Array),
+    /// A column arrow would not give a formatter for, so its cells say so
+    /// instead of standing in for the rest of the file's.
+    Unreadable,
     /// Everything else goes through arrow's formatter, which handles
     /// timestamps, dates, decimals, and nested types.
     Display {
@@ -422,6 +438,7 @@ impl<'a> CellFormatter<'a> {
                 Some(bytes) => CellValue::Bytes(CellBytes::from(bytes)),
                 None => CellValue::Empty,
             },
+            Self::Unreadable => CellValue::from("<unreadable column>"),
             Self::Int { array, width } => number_cell(array, row, |v| CellValue::int(v, *width)),
             Self::UInt(array) => number_cell(array, row, |v| v.into()),
             Self::Float32(array) => number_cell(array, row, |v| v.into()),
@@ -623,7 +640,7 @@ mod tests {
     use super::*;
     use arrow::array::{
         BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Float64Array, Int32Array,
-        Int64Array, StringArray, TimestampMillisecondArray,
+        Int64Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
@@ -816,6 +833,62 @@ mod tests {
         assert_eq!(row[2], 0.1234567890123456f64.into());
         assert!(row[3].to_string().starts_with("1970-01-01T00:00:00"));
         assert_eq!(row[4], CellValue::Bytes(CellBytes::Inline(vec![1, 2, 3, 4])));
+    }
+
+    #[test]
+    fn test_a_timestamp_adjusted_to_utc_reads_as_a_time() {
+        // Every writer that records an instant produces this column — a
+        // TIMESTAMP with isAdjustedToUTC, which arrow names a zone for. Without
+        // a zone database to look the name up in, formatting it fails, and a
+        // column that cannot be formatted used to take the whole batch with it
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "received_at",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64])
+                        .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+            (
+                "doc_id",
+                Arc::new(Int64Array::from(vec![7i64])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let file = write_parquet(&batch, 1000);
+        let source = ParquetDataSource::new(file.path()).unwrap();
+
+        let row = source.get_row(0).unwrap();
+        assert!(
+            row[0].to_string().starts_with("2023-11-14T22:13:20"),
+            "{}",
+            row[0]
+        );
+        // The column beside it decoded too, rather than every cell in the row
+        // becoming an error
+        assert_eq!(row[1], 7i64.into());
+    }
+
+    #[test]
+    fn test_a_column_with_no_formatter_does_not_cost_the_others() {
+        // A zone no database knows stands in for any type this build cannot
+        // render: the column says so, and the row is otherwise the file's
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "when",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![0i64]).with_timezone("Not/AZone"),
+                ) as ArrayRef,
+            ),
+            ("id", Arc::new(Int64Array::from(vec![7i64])) as ArrayRef),
+        ])
+        .unwrap();
+
+        let mut rows = Vec::new();
+        append_batch(&batch, &mut rows);
+
+        assert_eq!(rows[0][0], CellValue::from("<unreadable column>"));
+        assert_eq!(rows[0][1], 7i64.into());
     }
 
     #[test]
