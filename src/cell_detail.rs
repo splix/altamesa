@@ -3,7 +3,7 @@ use crate::cell_save::{SaveError, SaveOutcome};
 use crate::data_source::{CellContent, CellExtent};
 use crate::hex_dump::LineLayout;
 use crate::virtual_scroll::VirtualScroll;
-use crate::{hex_dump, json_format, Message};
+use crate::{hex_dump, json_format, xml_format, Message};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -51,6 +51,16 @@ const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 /// unaffected: it writes the value, not what the window shows.
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Most text the window will try to lay out.
+///
+/// Laying a value out costs more than showing it and is paid for twice over:
+/// parsing and writing happen on the thread every window shares, and the
+/// result can be many times the size of what went in — indentation alone
+/// turns deeply nested JSON into tens of megabytes. Well under
+/// [`MAX_TEXT_BYTES`], because a value can be worth showing without being
+/// worth the pause, and the pane still shows it unformatted.
+const MAX_FORMAT_BYTES: usize = 256 * 1024;
+
 /// A projection of the cell value; one tab each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
@@ -63,13 +73,15 @@ pub enum DetailTab {
 /// How the text tab lays the value out.
 ///
 /// More renderings are expected here as formats a column carries as text get
-/// recognised — XML, and CSV within a cell.
+/// recognised — CSV within a cell, or a decoded protobuf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFormat {
     /// Byte for byte what the file holds.
     Raw,
     /// The same value re-indented as JSON.
     Json,
+    /// The same value re-indented as XML.
+    Xml,
 }
 
 impl TextFormat {
@@ -77,6 +89,7 @@ impl TextFormat {
         match self {
             Self::Raw => "Unformatted",
             Self::Json => "JSON",
+            Self::Xml => "XML",
         }
     }
 }
@@ -116,10 +129,11 @@ enum TextView {
     Binary,
     Shown {
         text: String,
-        /// The same value laid out, where it turns out to be JSON. Built once
-        /// with the view rather than per frame, and kept beside the original
-        /// because the selector switches between the two at no notice.
-        json: Option<String>,
+        /// The same value laid out, and which format that turned out to be —
+        /// one at most, since a value opening with `<?xml` is not also JSON.
+        /// Built once with the view rather than per frame, and kept beside the
+        /// original because the selector switches between them at no notice.
+        formatted: Option<(TextFormat, String)>,
     },
     /// Text past [`MAX_TEXT_BYTES`], kept as its length alone — holding the
     /// string would cost the memory without a pane to put it in.
@@ -136,11 +150,14 @@ impl TextView {
     }
 
     fn shown(text: String) -> Self {
-        // The cap is on what the pane lays out, not on what the value holds:
-        // laying a value out makes it larger than the one line it arrived as,
-        // and it is still one widget shaping all of it
-        let json = json_format::pretty(&text).filter(|json| json.len() <= MAX_TEXT_BYTES);
-        Self::Shown { text, json }
+        // Checked going in and coming out: what a value costs to lay out is
+        // its own size, and what the pane then has to shape is the size of the
+        // result, which is the larger of the two
+        let formatted = (text.len() <= MAX_FORMAT_BYTES)
+            .then(|| laid_out(&text))
+            .flatten()
+            .filter(|(_, out)| out.len() <= MAX_TEXT_BYTES);
+        Self::Shown { text, formatted }
     }
 
     /// The text a binary value turns out to hold, if it holds any.
@@ -179,10 +196,12 @@ impl TextView {
         }
     }
 
-    /// The value laid out as JSON, where it is JSON.
-    fn json(&self) -> Option<&str> {
+    /// The value laid out, and the format that turned out to be.
+    fn formatted(&self) -> Option<(TextFormat, &str)> {
         match self {
-            Self::Shown { json, .. } => json.as_deref(),
+            Self::Shown { formatted, .. } => {
+                formatted.as_ref().map(|(format, out)| (*format, out.as_str()))
+            }
             _ => None,
         }
     }
@@ -191,21 +210,32 @@ impl TextView {
     /// value itself, so a format the view cannot produce leaves the pane
     /// showing the value rather than nothing.
     fn in_format(&self, format: TextFormat) -> Option<&str> {
-        match format {
-            TextFormat::Raw => self.raw(),
-            TextFormat::Json => self.json().or_else(|| self.raw()),
+        match self.formatted() {
+            Some((laid_out, out)) if laid_out == format => Some(out),
+            _ => self.raw(),
         }
     }
 
-    /// The rendering a value opens on: JSON where there is JSON to show,
+    /// The rendering a value opens on: the laid-out one where there is one,
     /// since a minified value on one line is what the window was opened to
     /// get away from.
     fn opening_format(&self) -> TextFormat {
-        match self.json() {
-            Some(_) => TextFormat::Json,
+        match self.formatted() {
+            Some((format, _)) => format,
             None => TextFormat::Raw,
         }
     }
+}
+
+/// The value laid out, in whichever format it turns out to be written in.
+///
+/// Each formatter decides for itself whether the value is its business, and
+/// they cannot both say yes: what opens a JSON document does not open an XML
+/// one.
+fn laid_out(text: &str) -> Option<(TextFormat, String)> {
+    json_format::pretty(text)
+        .map(|out| (TextFormat::Json, out))
+        .or_else(|| xml_format::pretty(text).map(|out| (TextFormat::Xml, out)))
 }
 
 /// The head of a value as text, or None when it is not UTF-8 at all.
@@ -657,7 +687,7 @@ impl CellDetail {
     /// Whether the text tab has more than one way to show this value, which
     /// is the only case the selector has anything to offer.
     fn has_format_choice(&self) -> bool {
-        self.tab == DetailTab::Text && self.text.json().is_some()
+        self.tab == DetailTab::Text && self.text.formatted().is_some()
     }
 
     /// Picks how the text tab lays the value out, next to the pane it
@@ -667,8 +697,9 @@ impl CellDetail {
         if !self.has_format_choice() {
             return None;
         }
+        let (laid_out, _) = self.text.formatted()?;
 
-        let buttons = [TextFormat::Raw, TextFormat::Json].map(|format| {
+        let buttons = [TextFormat::Raw, laid_out].map(|format| {
             choice_button(
                 format.label(),
                 self.format == format,
@@ -879,22 +910,42 @@ mod tests {
     }
 
     #[test]
-    fn test_json_too_large_to_lay_out_is_not_offered() {
-        // Laying a value out only makes it longer, and the cap is there
-        // because one widget shapes everything the pane holds
+    fn test_a_value_too_large_to_lay_out_is_shown_as_it_is() {
+        // Small enough for the pane, too large to spend the shared thread
+        // parsing and writing out again
         let mut minified = String::from("{\"end\":true");
-        while minified.len() < MAX_TEXT_BYTES - 100 {
+        while minified.len() < MAX_FORMAT_BYTES {
             minified.push_str(&format!(",\"key_{}\":1", minified.len()));
         }
         minified.push('}');
         assert!(minified.len() < MAX_TEXT_BYTES);
-        assert!(json_format::pretty(&minified).unwrap().len() > MAX_TEXT_BYTES);
 
-        let detail = detail(CellValue::from(minified));
+        let detail = detail(CellValue::from(minified.clone()));
 
-        assert!(detail.text.json().is_none());
+        assert_eq!(detail.text.raw(), Some(minified.as_str()));
+        assert!(detail.text.formatted().is_none());
         assert_eq!(detail.format, TextFormat::Raw);
         assert!(!detail.has_format_choice());
+    }
+
+    #[test]
+    fn test_a_laid_out_value_too_large_for_the_pane_is_dropped() {
+        // Indentation is what grows: a hundred levels deep, every line of a
+        // long array carries two hundred spaces in front of it, so a value
+        // well inside both caps going in lands far outside one coming out
+        let deep = format!(
+            "{}{}{}",
+            "[".repeat(100),
+            (0..20_000).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+            "]".repeat(100)
+        );
+        assert!(deep.len() < MAX_FORMAT_BYTES);
+        assert!(json_format::pretty(&deep).unwrap().len() > MAX_TEXT_BYTES);
+
+        let detail = detail(CellValue::from(deep));
+
+        assert!(detail.text.formatted().is_none());
+        assert_eq!(detail.format, TextFormat::Raw);
     }
 
     #[test]
@@ -906,6 +957,32 @@ mod tests {
         assert_eq!(detail.format, TextFormat::Raw);
         assert!(!detail.has_format_choice());
         assert!(detail.format_selector(window::Id::unique()).is_none());
+    }
+
+    #[test]
+    fn test_xml_opens_laid_out_with_the_original_a_click_away() {
+        let mut detail = detail(CellValue::from(
+            r#"<?xml version="1.0"?><root><item id="1">first</item></root>"#,
+        ));
+
+        assert_eq!(detail.format, TextFormat::Xml);
+        assert_eq!(detail.text.formatted().map(|(format, _)| format), Some(TextFormat::Xml));
+        assert!(detail.text.in_format(TextFormat::Xml).unwrap().lines().count() > 1);
+
+        let _ = detail.update(DetailMessage::SelectFormat(TextFormat::Raw));
+        assert_eq!(
+            detail.text.in_format(detail.format),
+            Some(r#"<?xml version="1.0"?><root><item id="1">first</item></root>"#)
+        );
+    }
+
+    #[test]
+    fn test_a_format_the_value_is_not_falls_back_to_the_value() {
+        // Nothing sets the selector to a format the value does not have, but
+        // an empty pane would be the worst way to find out if anything did
+        let detail = detail(CellValue::from(r#"{"id":1}"#));
+
+        assert_eq!(detail.text.in_format(TextFormat::Xml), Some(r#"{"id":1}"#));
     }
 
     #[test]

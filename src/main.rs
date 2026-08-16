@@ -12,6 +12,7 @@ mod parquet_source;
 mod row_cache;
 mod virtual_scroll;
 mod virtual_table;
+mod xml_format;
 
 use avro_source::AvroDataSource;
 use cell::{CellRef, Row};

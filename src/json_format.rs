@@ -15,6 +15,12 @@ use serde_json::{Serializer, Value};
 /// window would pay for nothing. It also settles what counts as JSON here: a
 /// bare number or quoted string is a valid JSON document, and laying one out
 /// would produce the value it already is.
+///
+/// The value goes through a parser, so what comes back is what the parser
+/// made of it. Keys keep their order and numbers their digits, but a repeated
+/// key does not survive — `{"id":1,"id":2}` lays out as `{ "id": 2 }`, which
+/// is what every JSON reader would do with it and still not what the file
+/// holds. Unformatted is where the value itself stays.
 pub fn pretty(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if !trimmed.starts_with(['{', '[']) {
@@ -75,6 +81,13 @@ mod tests {
 
         assert!(pretty.contains("3.14159265358979311599796346854"), "{}", pretty);
         assert!(pretty.contains("18446744073709551615"), "{}", pretty);
+    }
+
+    #[test]
+    fn test_a_repeated_key_does_not_survive_the_parser() {
+        // Pinned because it is the one thing the laid-out view cannot show,
+        // and the window opens on that view
+        assert_eq!(pretty(r#"{"id":1,"id":2}"#).unwrap(), r#"{ "id": 2 }"#);
     }
 
     #[test]
