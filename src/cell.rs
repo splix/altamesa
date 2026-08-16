@@ -194,17 +194,18 @@ impl CellValue {
         self.has_content().then(|| self.to_string())
     }
 
-    /// The value as a table cell renders it, at most `max_chars` of it.
+    /// The value as a table cell renders it: one line, at most `max_chars`
+    /// of it.
     ///
     /// A cell is a few hundred pixels wide and clips what does not fit, so
     /// the rest is invisible — and laying out a megabyte to hide all but
     /// sixty characters of it is the most expensive thing a frame can do.
+    ///
+    /// What a row makes of the rest is [`preview`]: a cell is one line tall
+    /// and a value in a file is not.
     pub fn cell_text(&self, max_chars: usize) -> String {
         match self {
-            Self::Text(text) => match text.char_indices().nth(max_chars) {
-                Some((end, _)) => text[..end].to_string(),
-                None => text.to_string(),
-            },
+            Self::Text(text) => preview(text, max_chars),
             other => other.to_string(),
         }
     }
@@ -279,6 +280,42 @@ impl CellValue {
             other => Cow::Owned(other.to_string().into_bytes()),
         }
     }
+}
+
+/// The first line's worth of a value, for the one line a table cell has.
+///
+/// A cell is a row tall, and text in a file is not: a value with newlines in
+/// it would be laid out over lines the row has no room for, and the rows below
+/// it would be pushed out of place by a value three screens tall. Every run of
+/// whitespace becomes one space so the words either side of a line break stay
+/// apart, and control characters go entirely — a cell is no place for a NUL or
+/// half an escape sequence.
+///
+/// A preview, in other words, and only that: the detail window shows the value
+/// with its own lines, and the clipboard copies it that way too.
+///
+/// Reads at most `max_chars` characters of the value, which is a bound on the
+/// work as much as on the result — this runs for every cell on screen, every
+/// frame.
+fn preview(text: &str, max_chars: usize) -> String {
+    let mut preview = String::new();
+    let mut break_pending = false;
+
+    for char in text.chars().take(max_chars) {
+        if char.is_whitespace() {
+            // Not in front of the value, where it would only push the text
+            // off the edge it is aligned to
+            break_pending = !preview.is_empty();
+        } else if !char.is_control() {
+            if break_pending {
+                preview.push(' ');
+                break_pending = false;
+            }
+            preview.push(char);
+        }
+    }
+
+    preview
 }
 
 /// A row the file promises but cannot deliver.
@@ -505,6 +542,62 @@ mod tests {
         // its own to cut
         assert_eq!(CellValue::from("short").cell_text(64), "short");
         assert_eq!(CellValue::from(42i64).cell_text(64), "42");
+    }
+
+    #[test]
+    fn test_a_multi_line_value_previews_on_one_line() {
+        // Laid out as it is, this value is three rows tall and the rows under
+        // it are three rows out of place
+        let cell = CellValue::from("<?xml version=\"1.0\"?>\n  <root>\n    <item>x</item>");
+
+        assert_eq!(
+            cell.cell_text(64),
+            "<?xml version=\"1.0\"?> <root> <item>x</item>"
+        );
+    }
+
+    #[test]
+    fn test_a_break_between_words_stays_a_gap() {
+        // Dropping the break instead of standing in for it would run the
+        // words either side of it together
+        assert_eq!(CellValue::from("first\nsecond").cell_text(64), "first second");
+        assert_eq!(CellValue::from("first \t\r\n  second").cell_text(64), "first second");
+    }
+
+    #[test]
+    fn test_a_preview_starts_at_the_value() {
+        // Indentation in front would push the text off the edge it is
+        // aligned to, and show as a cell that starts empty
+        assert_eq!(CellValue::from("\n\n   indented").cell_text(64), "indented");
+    }
+
+    #[test]
+    fn test_control_characters_are_left_out_of_a_preview() {
+        // Half an escape sequence in a cell renders as boxes at best
+        let cell = CellValue::from("before\u{0}\u{1b}[31mafter");
+
+        assert_eq!(cell.cell_text(64), "before[31mafter");
+    }
+
+    #[test]
+    fn test_the_value_itself_keeps_its_lines() {
+        // The preview is the table's business; every other reader of the
+        // value — the detail window, the clipboard, a save — gets the value
+        let cell = CellValue::from("first\nsecond");
+
+        assert_eq!(cell.to_string(), "first\nsecond");
+        assert_eq!(cell.as_text().unwrap(), "first\nsecond");
+        assert_eq!(cell.clipboard_text().unwrap(), "first\nsecond");
+        assert_eq!(cell.file_bytes().as_ref(), b"first\nsecond");
+    }
+
+    #[test]
+    fn test_a_preview_reads_no_more_than_it_has_to() {
+        // The cap is on what is read, not on what comes back: this runs for
+        // every cell on screen on every frame
+        let cell = CellValue::from(format!("{}tail", "\n".repeat(1_000_000)));
+
+        assert_eq!(cell.cell_text(64), "");
     }
 
     #[test]
