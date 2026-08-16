@@ -55,11 +55,19 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 ///
 /// Laying a value out costs more than showing it and is paid for twice over:
 /// parsing and writing happen on the thread every window shares, and the
-/// result can be many times the size of what went in — indentation alone
-/// turns deeply nested JSON into tens of megabytes. Well under
-/// [`MAX_TEXT_BYTES`], because a value can be worth showing without being
-/// worth the pause, and the pane still shows it unformatted.
-const MAX_FORMAT_BYTES: usize = 256 * 1024;
+/// result can be many times the size of what went in — a megabyte of deeply
+/// nested JSON takes about a quarter of a second and passes through twenty
+/// megabytes on the way. Half of what the pane will hold is the compromise:
+/// documents this size are ordinary in a blob column, and the window still
+/// shows the ones past it, unformatted.
+const MAX_FORMAT_BYTES: usize = MAX_TEXT_BYTES / 2;
+
+/// The mark a value may open with to say that it is UTF-8.
+///
+/// Encoding, not content: it is what a writer put in front of the value, not
+/// something the value says. The text view starts after it, while the byte
+/// view and a save still have it — those are about the bytes.
+const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
 /// A projection of the cell value; one tab each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +84,7 @@ pub enum DetailTab {
 /// recognised — CSV within a cell, or a decoded protobuf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFormat {
-    /// Byte for byte what the file holds.
+    /// What the file holds, less the mark that says how it is encoded.
     Raw,
     /// The same value re-indented as JSON.
     Json,
@@ -149,7 +157,13 @@ impl TextView {
         }
     }
 
-    fn shown(text: String) -> Self {
+    fn shown(mut text: String) -> Self {
+        // In front of the value, the mark hides the `<?xml` or the `{` that
+        // says which format this is — and shows up in the pane as a character
+        // nobody can see
+        if text.starts_with(BYTE_ORDER_MARK) {
+            text.drain(..BYTE_ORDER_MARK.len_utf8());
+        }
         // Checked going in and coming out: what a value costs to lay out is
         // its own size, and what the pane then has to shape is the size of the
         // result, which is the larger of the two
@@ -974,6 +988,44 @@ mod tests {
             detail.text.in_format(detail.format),
             Some(r#"<?xml version="1.0"?><root><item id="1">first</item></root>"#)
         );
+    }
+
+    #[test]
+    fn test_a_byte_order_mark_does_not_hide_the_document() {
+        // How a writer that announces UTF-8 leaves a blob: three bytes in
+        // front of the declaration, which is where the window looks
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"<?xml version="1.0"?><a>text</a>"#);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
+
+        let _ = detail.update(loaded(bytes));
+
+        assert_eq!(detail.tab, DetailTab::Text);
+        assert_eq!(detail.format, TextFormat::Xml);
+        // The mark is not the value, so the text starts where the value does
+        assert!(detail.text.raw().unwrap().starts_with("<?xml"), "{:?}", detail.text.raw());
+    }
+
+    #[test]
+    fn test_a_byte_order_mark_leaves_the_bytes_alone() {
+        // The byte view is about the bytes, and a save writes the file's own
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"id":1}"#);
+        let mut detail = detail(CellValue::Bytes(CellBytes::Size(bytes.len())));
+        let _ = detail.update(loaded(bytes));
+
+        let _ = detail.update(DetailMessage::SelectTab(DetailTab::Hex));
+        assert!(detail.clipboard_text().unwrap().contains("ef bb bf"));
+    }
+
+    #[test]
+    fn test_a_mark_inside_the_value_is_left_where_it_is() {
+        // Only the one in front is encoding; further in it is a character the
+        // value contains
+        let text = format!("head{}tail", BYTE_ORDER_MARK);
+        let detail = detail(CellValue::from(text.clone()));
+
+        assert_eq!(detail.text.raw(), Some(text.as_str()));
     }
 
     #[test]
