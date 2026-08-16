@@ -21,6 +21,12 @@ const NARROWEST_CHAR_WIDTH: f32 = 3.0;
 /// so rendering or measuring it is work nobody sees.
 pub const MAX_CELL_CHARS: usize = (MAX_COLUMN_WIDTH / NARROWEST_CHAR_WIDTH) as usize;
 
+/// The room `chars` of content takes, within the bounds a column is allowed
+/// to take.
+fn column_width(chars: usize) -> f32 {
+    ((chars as f32 * CHAR_WIDTH) + CELL_PADDING).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
+}
+
 /// Manages column widths for table display.
 /// Supports proportional resizing while respecting min/max bounds.
 /// Columns can be "fixed" by user interaction, exempting them from auto-resize.
@@ -32,44 +38,51 @@ pub struct Columns {
     widths: Vec<f32>,
     /// Tracks which columns have user-set fixed widths
     fixed: Vec<bool>,
+    /// Per column, the width auto-resizing refuses to shrink it below.
+    /// Usually [`MIN_COLUMN_WIDTH`]; wider where the values are unreadable
+    /// once cut. Dragging a column narrower is still the user's call.
+    min_widths: Vec<f32>,
 }
 
 impl Columns {
     /// Creates a new Columns instance with the given initial widths.
     /// These widths serve as both the initial display widths and the proportional base.
     pub fn new(widths: Vec<f32>) -> Self {
+        let min_widths = vec![MIN_COLUMN_WIDTH; widths.len()];
+        Self::with_minimums(widths, min_widths)
+    }
+
+    fn with_minimums(widths: Vec<f32>, min_widths: Vec<f32>) -> Self {
         let len = widths.len();
         Self {
             base_widths: widths.clone(),
             widths,
             fixed: vec![false; len],
+            min_widths,
         }
     }
 
     /// Estimate column widths from headers and a sample of rows, so files
     /// open at a reasonable layout without scanning all content.
     pub fn estimate(headers: &[String], sample: &[Row]) -> Self {
-        // Measure display columns, not bytes or chars: multi-byte text
-        // (Cyrillic) must not inflate the estimate, while double-width
-        // glyphs (CJK) need twice the room
+        // Each value states its own room twice over: what it would like, and
+        // what it cannot go below without becoming unreadable
         use unicode_width::UnicodeWidthStr;
-        let mut max_chars: Vec<usize> = headers.iter().map(|h| h.width()).collect();
+        let mut wanted: Vec<usize> = headers.iter().map(|h| h.width()).collect();
+        let mut floors: Vec<usize> = vec![0; wanted.len()];
         for row in sample {
             for (i, cell) in row.iter().enumerate() {
-                if i < max_chars.len() {
-                    max_chars[i] = max_chars[i].max(cell.cell_text(MAX_CELL_CHARS).width());
+                if i < wanted.len() {
+                    wanted[i] = wanted[i].max(cell.display_width(MAX_CELL_CHARS));
+                    floors[i] = floors[i].max(cell.min_display_width());
                 }
             }
         }
 
-        let widths = max_chars
-            .iter()
-            .map(|&chars| {
-                ((chars as f32 * CHAR_WIDTH) + CELL_PADDING).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
-            })
-            .collect();
-
-        Self::new(widths)
+        Self::with_minimums(
+            wanted.iter().copied().map(column_width).collect(),
+            floors.iter().copied().map(column_width).collect(),
+        )
     }
 
     /// Returns the current column widths.
@@ -103,6 +116,9 @@ impl Columns {
 
     /// Resize columns proportionally to fill the available width.
     /// Fixed columns keep their widths; remaining space is distributed among non-fixed columns.
+    /// A column crowded by its neighbours stops at its own minimum rather
+    /// than at the global one, so a table too wide for the window overflows
+    /// into the horizontal scroll instead of cutting values that need the room.
     pub fn resize(&mut self, available_width: f32) {
         if self.base_widths.is_empty() {
             return;
@@ -153,10 +169,10 @@ impl Columns {
                 let proportion = self.base_widths[i] / remaining_base;
                 let target = remaining_width * proportion;
 
-                if target < MIN_COLUMN_WIDTH {
-                    new_widths[i] = MIN_COLUMN_WIDTH;
+                if target < self.min_widths[i] {
+                    new_widths[i] = self.min_widths[i];
                     locked[i] = true;
-                    remaining_width -= MIN_COLUMN_WIDTH;
+                    remaining_width -= self.min_widths[i];
                     remaining_base -= self.base_widths[i];
                     any_locked = true;
                 } else if target > MAX_COLUMN_WIDTH {
@@ -178,7 +194,7 @@ impl Columns {
             if !locked[i] {
                 let proportion = self.base_widths[i] / remaining_base;
                 new_widths[i] =
-                    (remaining_width * proportion).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+                    (remaining_width * proportion).clamp(self.min_widths[i], MAX_COLUMN_WIDTH);
             }
         }
 
@@ -190,7 +206,7 @@ impl Columns {
 mod tests {
     use super::*;
 
-    use crate::cell::CellValue;
+    use crate::cell::{CellBytes, CellValue};
 
     fn text_row(cells: &[&str]) -> Row {
         cells.iter().map(|&c| CellValue::from(c)).collect()
@@ -205,6 +221,46 @@ mod tests {
         let columns = Columns::estimate(&["h".to_string()], &sample);
 
         assert_eq!(columns.widths(), &[MAX_COLUMN_WIDTH]);
+    }
+
+    #[test]
+    fn test_estimate_fits_byte_sizes_larger_than_the_sample() {
+        use unicode_width::UnicodeWidthStr;
+
+        // The first rows hold small blobs, but the column must still show
+        // the seven-digit sizes further down the file
+        let sample = vec![vec![CellValue::Bytes(CellBytes::Size(1243))]];
+        let columns = Columns::estimate(&["blob".to_string()], &sample);
+
+        let widest = CellValue::Bytes(CellBytes::Size(9_999_999)).to_string();
+        assert!(columns.widths()[0] >= widest.width() as f32 * CHAR_WIDTH + CELL_PADDING);
+    }
+
+    #[test]
+    fn test_a_crowded_table_still_shows_whole_byte_sizes() {
+        // Twelve columns in a narrow window shrink to the floor, and a size
+        // cut short is not a smaller size — it is no size at all
+        let headers: Vec<String> = (0..12).map(|i| format!("col{i}")).collect();
+        let mut row: Row = vec![CellValue::from("some text value"); 12];
+        row[3] = CellValue::Bytes(CellBytes::Size(1243));
+
+        let mut columns = Columns::estimate(&headers, &[row]);
+        columns.resize(600.0);
+
+        let widest = CellValue::Bytes(CellBytes::Size(9_999_999)).to_string();
+        assert!(columns.widths()[3] >= column_width(widest.len()));
+        // Its neighbours give up the space instead: text still reads cut short
+        assert_eq!(columns.widths()[0], MIN_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn test_estimate_fits_hex_rather_than_a_size_hint() {
+        // Values short enough to render as hex show their digits, so the
+        // column is measured on those and not on a hint it never displays
+        let sample = vec![vec![CellValue::Bytes(CellBytes::Inline(vec![0xab; 12]))]];
+        let columns = Columns::estimate(&["hash".to_string()], &sample);
+
+        assert_eq!(columns.widths()[0], 24.0 * CHAR_WIDTH + CELL_PADDING);
     }
 
     #[test]

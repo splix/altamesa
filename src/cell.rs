@@ -6,6 +6,15 @@ use std::sync::Arc;
 /// values — hashes (SHA-256 is 32 bytes), UUIDs, addresses — stay readable.
 const MAX_HEX_BYTES: usize = 32;
 
+/// Digits of size a binary column is measured for, however small the sizes
+/// in the sampled rows happen to be.
+///
+/// Sizes vary row to row far more than text does, so a column fitted to the
+/// `<1243 bytes>` at the top of the file clips the `<106195 bytes>` a few
+/// screens down. Seven digits covers blobs up to ~10 MB; past that the
+/// column has to be widened by hand.
+const SIZE_HINT_DIGITS: u32 = 7;
+
 /// A row as served to the viewport.
 pub type Row = Vec<CellValue>;
 
@@ -120,6 +129,26 @@ impl CellBytes {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Whether the value renders as a size hint rather than as hex digits.
+    fn shows_size(&self) -> bool {
+        !matches!(self, Self::Inline(bytes) if bytes.len() <= MAX_HEX_BYTES)
+    }
+
+    /// The room this value's size hint asks for: never less than the floor
+    /// every hint shares, so a column fitted on the small blobs at the top of
+    /// a file still shows the bigger sizes further down.
+    fn hint_width(&self) -> usize {
+        self.to_string().len().max(size_hint_width())
+    }
+}
+
+/// The room a size hint asks a column for, read off the widest hint a column
+/// is fitted for so it stays right if the wording changes.
+fn size_hint_width() -> usize {
+    CellBytes::Size(10usize.pow(SIZE_HINT_DIGITS) - 1)
+        .to_string()
+        .len()
 }
 
 impl From<&[u8]> for CellBytes {
@@ -177,6 +206,34 @@ impl CellValue {
                 None => text.to_string(),
             },
             other => other.to_string(),
+        }
+    }
+
+    /// How much room a column needs to show this value whole, in display
+    /// columns — not bytes or chars, so multi-byte text (Cyrillic) does not
+    /// inflate a column while double-width glyphs (CJK) get twice the room.
+    ///
+    /// Not always the width of the text the cell renders today: a size hint
+    /// asks for the room a seven-digit size needs, whatever size it holds.
+    pub fn display_width(&self, max_chars: usize) -> usize {
+        use unicode_width::UnicodeWidthStr;
+        match self {
+            Self::Bytes(bytes) if bytes.shows_size() => bytes.hint_width(),
+            other => other.cell_text(max_chars).width(),
+        }
+    }
+
+    /// The width a column has to keep for this value even when space runs
+    /// short, because cutting it makes it wrong rather than merely shorter.
+    ///
+    /// Most values survive a cut: the start of a name or of a hash still says
+    /// which one it is. A size hint does not — `<106195 b` reads as neither a
+    /// size nor a value — so it asks for all of its room, and everything else
+    /// asks for none.
+    pub fn min_display_width(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) if bytes.shows_size() => bytes.hint_width(),
+            _ => 0,
         }
     }
 
@@ -273,9 +330,9 @@ impl fmt::Display for CellBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             // The same rule for every file format: short values as hex,
-            // anything longer as a size placeholder — dumping large blobs
-            // into the UI is unreadable and expensive
-            Self::Inline(bytes) if bytes.len() <= MAX_HEX_BYTES => {
+            // anything longer as a size hint — dumping large blobs into the
+            // UI is unreadable and expensive
+            Self::Inline(bytes) if !self.shows_size() => {
                 for byte in bytes {
                     write!(f, "{:02x}", byte)?;
                 }
@@ -381,6 +438,26 @@ mod tests {
         let cell = CellValue::from(&blob[..]);
         assert_eq!(cell, CellValue::Bytes(CellBytes::Size(33)));
         assert_eq!(cell.to_string(), "<33 bytes>");
+    }
+
+    #[test]
+    fn test_size_hint_asks_for_room_beyond_its_own_size() {
+        // Every hint in a column asks for the same room, so a column fitted
+        // on small blobs still shows the seven-digit sizes lower down
+        let small = CellValue::from(&[0u8; 33][..]);
+        assert_eq!(small.to_string(), "<33 bytes>");
+        assert_eq!(small.display_width(64), "<9999999 bytes>".len());
+    }
+
+    #[test]
+    fn test_hex_is_measured_as_rendered() {
+        let cell = CellValue::from(&[0x5au8; 8][..]);
+        assert_eq!(cell.display_width(64), 16);
+    }
+
+    #[test]
+    fn test_wide_glyphs_ask_for_twice_the_room() {
+        assert_eq!(CellValue::from("漢字").display_width(64), 4);
     }
 
     #[test]
